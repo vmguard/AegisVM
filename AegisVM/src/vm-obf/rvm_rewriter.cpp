@@ -1,7 +1,3 @@
-// rvm_rewriter.cpp: partial post-link rewriter, cut down for the scratch notes.
-// Reads a PE32+ image, checks the headers, finds the RvmBegin/RvmEnd markers, pairs them
-// and plans the .rvm section. Translation, emission and the runtime stub patch are TODO.
-
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -120,8 +116,8 @@ struct RvmMarker {
 };
 
 struct RvmRegion {
-    std::size_t begin = 0;  // file offset of RvmBegin
-    std::size_t end = 0;    // file offset of RvmEnd
+    std::size_t begin = 0; // file offset of RvmBegin
+    std::size_t end = 0; // file offset of RvmEnd
 };
 
 static constexpr char kMarkerBegin[] = "RvmBegin";
@@ -419,8 +415,7 @@ struct RegionShadowTable {
     std::uint32_t handler_frames = 0;
 };
 
-// TODO: read the enclosing function's unwind data, decode the frame, and emit one record
-// per handler bearing frame; refuse the region when a declared handler cannot be read
+
 static bool build_region_shadow_table(const std::vector<std::uint8_t>& img,
                                       const PeView& view, const RvmRegion& region,
                                       RegionShadowTable& table, const char** why) {
@@ -432,11 +427,150 @@ static bool build_region_shadow_table(const std::vector<std::uint8_t>& img,
     return false;
 }
 
+// one entry per emitted record, so a handler that names an address inside the region has a record to continue at
+struct RvmResumeEntry {
+    std::uint32_t guest_rva = 0;
+    std::uint32_t record = 0;
+};
+
+static constexpr std::uint32_t kResumeMapMagic = 0x4D525357u;  // RWSM
+static constexpr std::uint32_t kResumeMapVersion = 1;
+static constexpr std::uint32_t kResumeMapMax = 4096;
+static constexpr std::size_t kResumeMapHeader = 16;
+static constexpr std::size_t kResumeMapEntry = 8;
+
+struct RegionResumeMap {
+    std::vector<RvmResumeEntry> entries;
+    std::uint32_t instructions = 0;
+};
+
+static void put_u32_le(std::vector<std::uint8_t>& out, std::uint32_t value) {
+    for (unsigned i = 0; i < 4; ++i)
+        out.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
+}
+
+static std::uint32_t get_u32_le(const std::uint8_t* p) {
+    return static_cast<std::uint32_t>(p[0]) |
+           (static_cast<std::uint32_t>(p[1]) << 8) |
+           (static_cast<std::uint32_t>(p[2]) << 16) |
+           (static_cast<std::uint32_t>(p[3]) << 24);
+}
+
+static std::size_t resume_map_bytes(std::uint32_t entries) {
+    return kResumeMapHeader + static_cast<std::size_t>(entries) * kResumeMapEntry;
+}
+
+// TODO: record the guest rva of every emitted record in the translator, then fill this map
+// from that list; today the translator keeps no per-record rva
+static bool build_region_resume_map(const std::vector<std::uint8_t>& img,
+                                    const RvmRegion& region,
+                                    const std::vector<std::uint8_t>& bytecode,
+                                    RegionResumeMap& map, const char** why) {
+    (void)img;
+    (void)region;
+    (void)bytecode;
+    map = RegionResumeMap{};
+    if (why) *why = "record rvas are not recorded yet";
+    return false;
+}
+
+// the blob the runtime reads: header, then ascending guest rva and record pairs
+static bool serialize_region_resume_map(const RegionResumeMap& map,
+                                        std::vector<std::uint8_t>& out,
+                                        const char** why) {
+    out.clear();
+    if (map.entries.empty()) {
+        if (why) *why = "the resume map holds no entry";
+        return false;
+    }
+    if (map.entries.size() > kResumeMapMax) {
+        if (why) *why = "the resume map holds too many entries";
+        return false;
+    }
+    if (map.instructions == 0) {
+        if (why) *why = "the resume map names no instruction";
+        return false;
+    }
+    std::uint32_t previous = 0;
+    for (std::size_t i = 0; i < map.entries.size(); ++i) {
+        const RvmResumeEntry& entry = map.entries[i];
+        if (i != 0 && entry.guest_rva <= previous) {
+            if (why) *why = "the resume entries are not sorted";
+            return false;
+        }
+        if (entry.record >= map.instructions) {
+            if (why) *why = "a resume entry leaves the bytecode stream";
+            return false;
+        }
+        previous = entry.guest_rva;
+    }
+    out.reserve(resume_map_bytes(static_cast<std::uint32_t>(map.entries.size())));
+    put_u32_le(out, kResumeMapMagic);
+    put_u32_le(out, kResumeMapVersion);
+    put_u32_le(out, static_cast<std::uint32_t>(map.entries.size()));
+    put_u32_le(out, map.instructions);
+    for (const RvmResumeEntry& entry : map.entries) {
+        put_u32_le(out, entry.guest_rva);
+        put_u32_le(out, entry.record);
+    }
+    if (why) *why = nullptr;
+    return true;
+}
+
+// --validate check: an entry outside the stream or out of order would make the exact
+// lookup answer for an address the rewriter never emitted
+static bool validate_region_resume_map(const std::uint8_t* map, std::size_t size,
+                                       std::uint32_t image_size, const char** why) {
+    if (map == nullptr || size < kResumeMapHeader) {
+        if (why) *why = "resume map header is missing";
+        return false;
+    }
+    if (get_u32_le(map) != kResumeMapMagic) {
+        if (why) *why = "resume map magic mismatch";
+        return false;
+    }
+    if (get_u32_le(map + 4) != kResumeMapVersion) {
+        if (why) *why = "resume map version mismatch";
+        return false;
+    }
+    const std::uint32_t count = get_u32_le(map + 8);
+    const std::uint32_t instructions = get_u32_le(map + 12);
+    if (count == 0 || instructions == 0) {
+        if (why) *why = "resume map is empty";
+        return false;
+    }
+    if (count > kResumeMapMax || size != resume_map_bytes(count)) {
+        if (why) *why = "resume map size does not match its count";
+        return false;
+    }
+    std::uint32_t previous = 0;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const std::uint8_t* entry = map + kResumeMapHeader + i * kResumeMapEntry;
+        const std::uint32_t guest_rva = get_u32_le(entry);
+        const std::uint32_t record = get_u32_le(entry + 4);
+        if (guest_rva >= image_size) {
+            if (why) *why = "a resume entry leaves the published image";
+            return false;
+        }
+        if (i != 0 && guest_rva <= previous) {
+            if (why) *why = "resume entries are unsorted";
+            return false;
+        }
+        if (record >= instructions) {
+            if (why) *why = "a resume entry leaves the bytecode stream";
+            return false;
+        }
+        previous = guest_rva;
+    }
+    if (why) *why = nullptr;
+    return true;
+}
+
 struct RegionPlan {
     std::uint32_t seed = 0;
     std::size_t native_bytes = 0;
     std::size_t record_budget = 0;
-    std::vector<std::string> escapes;  // instructions that cannot be translated yet
+    std::vector<std::string> escapes;  // instructions that cannot be translated yet, but maybe soon
 };
 
 static RegionPlan plan_region(const std::vector<std::uint8_t>& img, const RvmRegion& region,
@@ -446,12 +580,12 @@ static RegionPlan plan_region(const std::vector<std::uint8_t>& img, const RvmReg
     plan.seed = derive_region_key(
         fnv1a_32(img.data() + region.begin, plan.native_bytes),
         static_cast<std::uint32_t>(index + 1));
-    // 16-byte records with room to grow past the native length
+    // 16 byte records with room to grow past the native length
     plan.record_budget = plan.native_bytes / 16 * 3 + 256;
     return plan;
 }
 
-// Marker scan
+// marker scan
 static void find_markers(const std::vector<std::uint8_t>& img,
                          std::vector<RvmMarker>& markers) {
     const auto scan = [&img, &markers](const char* needle, bool begin) {
@@ -595,6 +729,14 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "validate: no RvmBegin/RvmEnd region in the image\n");
             return 1;
         }
+        for (std::size_t i = 0; i < regions.size(); ++i) {
+            // a second rewrite of a taken-over body would read nops as guest bytes
+            if (is_virtualized_body(image.data() + regions[i].begin,
+                                    regions[i].end - regions[i].begin)) {
+                std::fprintf(stderr, "validate: region %zu is already virtualized\n", i);
+                return 1;
+            }
+        }
         std::printf("validate: ok (%zu region(s))\n", regions.size());
         return 0;
     }
@@ -629,10 +771,26 @@ int main(int argc, char** argv) {
         if (!build_region_shadow_table(image, view, regions[i], shadow, &why)) {
             std::printf("  plan %zu shadow: %s\n", i, why ? why : "unavailable");
         }
+        RegionResumeMap resume;
+        std::vector<std::uint8_t> resume_blob;
+        if (!build_region_resume_map(image, regions[i], {}, resume, &why)) {
+            std::printf("  plan %zu resume: %s\n", i, why ? why : "unavailable");
+        } else if (!serialize_region_resume_map(resume, resume_blob, &why)) {
+            std::printf("  plan %zu resume: %s\n", i, why ? why : "refused");
+        }
+        if (!resume_blob.empty() &&
+            !validate_region_resume_map(resume_blob.data(), resume_blob.size(),
+                                        static_cast<std::uint32_t>(
+                                            view.nt.OptionalHeader.SizeOfImage),
+                                        &why)) {
+            std::fprintf(stderr, "rvm_rewriter: region %zu resume map is invalid: %s\n", i,
+                         why ? why : "no reason");
+            return 1;
+        }
     }
 
-    // TODO: translate each region, emit .rvm via append_pe_section, fill the native body with
-    // kVirtualizedNoopPattern, patch the marked call sites and write_file the result
+    // TODO: translate each region, emit .rvm via append_pe_section, fill the native body with kVirtualizedNoopPattern
+    // patch the marked call sites and write_file the result
     std::fprintf(stderr,
                  "rvm_rewriter: translation is not implemented yet, %s not written\n",
                  output);
