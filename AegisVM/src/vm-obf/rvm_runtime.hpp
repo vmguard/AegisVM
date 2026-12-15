@@ -2,12 +2,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 namespace rvm {
 
 // Instruction encoding flags, byte 3
 enum : std::uint8_t {
     RVM_F_IMM64   = 0x01,  // imm64 in imm32 | imm32_hi << 32
+    RVM_F_SIGNED  = 0x01,  // same bit as imm64: signed multiply
     RVM_F_IMM32   = 0x02,  // 32-bit immediate in imm32
     RVM_F_REL32   = 0x04,  // signed branch offset from the next vip
     RVM_F_SIZE4   = 0x08,  // 32-bit operation
@@ -17,12 +19,16 @@ enum : std::uint8_t {
 };
 
 // Logical opcodes; values kept from the full set so records stay interchangeable.
-// Slots 3..6, 20..21, 42..61 are not defined in this stand-in.
+// Slots 42..61 are not defined in this stand-in.
 enum RvmOpcode : std::uint8_t {
     RVM_NOP    = 0,
 
     RVM_MOV_RR = 1,   // vreg[dst] = vreg[src]
     RVM_MOV_RI = 2,   // vreg[dst] = imm, 32 or 64 bit per flags
+    RVM_MOV_RM = 3,   // vreg[dst] = mem[vreg[src] + imm32]
+    RVM_MOV_MR = 4,   // mem[vreg[dst] + imm32] = vreg[src]
+    RVM_MOV_RF = 5,   // vreg[dst] = vflags
+    RVM_MOV_FR = 6,   // vflags = vreg[src]
 
     RVM_PUSH   = 7,
     RVM_POP    = 8,
@@ -38,6 +44,8 @@ enum RvmOpcode : std::uint8_t {
     RVM_SHL    = 17,
     RVM_SHR    = 18,
     RVM_SAR    = 19,
+    RVM_ROL    = 20,
+    RVM_ROR    = 21,
 
     RVM_NEG    = 22,
     RVM_NOT    = 23,
@@ -62,7 +70,7 @@ enum RvmOpcode : std::uint8_t {
     RVM_RET    = 40,  // vip = pop()
     RVM_HALT   = 41,
 
-    RVM_MAX    = 62,  // first unassigned slot; the decoy handler slots start here
+    RVM_MAX    = 62,  // decoy handler slots start here
 };
 
 // Register names
@@ -79,10 +87,10 @@ inline constexpr unsigned RVM_VSTACK_SLOTS = 256;
 
 // Virtual flag bits, placed where eflags puts them
 enum : std::uint64_t {
-    RVM_VF_ZF = 1ULL << 0,   // zero
-    RVM_VF_SF = 1ULL << 1,   // sign
-    RVM_VF_CF = 1ULL << 7,   // carry
-    RVM_VF_OF = 1ULL << 11,  // overflow
+    RVM_VF_ZF = 1ULL << 0,
+    RVM_VF_SF = 1ULL << 1, // sign
+    RVM_VF_CF = 1ULL << 7, // carry
+    RVM_VF_OF = 1ULL << 11, // overflow
 };
 
 inline std::uint64_t rvm_eflags_from_vflags(std::uint64_t vflags) noexcept {
@@ -120,10 +128,10 @@ inline std::uint64_t rvm_size_sign_mask(std::uint8_t size_flag) noexcept {
 
 inline int rvm_operand_width(std::uint8_t size_flag) noexcept {
     switch (size_flag & RVM_F_SIZEMSK) {
-    case RVM_F_SIZE4: return 4;
-    case RVM_F_SIZE2: return 2;
-    case RVM_F_SIZE1: return 1;
-    default:          return 8;
+    case RVM_F_SIZE4: return 32;
+    case RVM_F_SIZE2: return 16;
+    case RVM_F_SIZE1: return 8;
+    default:          return 64;
     }
 }
 
@@ -168,7 +176,32 @@ enum class RvmFaultCode : std::uint8_t {
     ResultBindingMismatch = 17,
     ShadowHandlerMissing  = 18,
     ShadowHandlerRefused  = 19,
+    ShadowResumeRefused   = 20,  // the map holds no record for the resume address
+    ShadowResumed         = 21,  // the interpreter continues at a staged record
 };
+
+// published per-region shadow table, one guest function triple per record
+inline constexpr std::uint32_t RVM_SHADOW_TABLE_MAGIC = 0x52465357u;
+inline constexpr std::uint32_t RVM_SHADOW_TABLE_VERSION = 1;
+inline constexpr std::uint32_t RVM_SHADOW_TABLE_MAX = 64;
+inline constexpr std::size_t RVM_SHADOW_TABLE_HEADER = 16;
+inline constexpr std::size_t RVM_SHADOW_TABLE_RECORD = 12;
+
+// published per-region map from a guest address to the record that translates it
+inline constexpr std::uint32_t RVM_SHADOW_RESUME_MAGIC = 0x4D525357u;
+inline constexpr std::uint32_t RVM_SHADOW_RESUME_VERSION = 1;
+inline constexpr std::uint32_t RVM_SHADOW_RESUME_MAX = 4096;
+inline constexpr std::size_t RVM_SHADOW_RESUME_HEADER = 16;
+inline constexpr std::size_t RVM_SHADOW_RESUME_ENTRY = 8;
+
+// a segment that keeps asking to resume is a loop, not a handler
+inline constexpr std::uint32_t RVM_SHADOW_RESUME_LIMIT = 8;
+
+// the one guest exception the runtime raises itself
+inline constexpr std::uint32_t RVM_SHADOW_EXCEPTION_ACCESS_VIOLATION = 0xC0000005u;
+
+// TODO: take the header size from the reader once it lands
+inline constexpr std::size_t RVM_BYTECODE_HEADER_BYTES = 16;
 
 // VM execution context, the fields this extract needs
 struct RvmContext {
@@ -211,6 +244,15 @@ struct RvmContext {
     const std::uint8_t* shadow_table;
     std::size_t shadow_table_records;
 
+    // resume map for the region, null when the rewriter published none
+    const std::uint8_t* shadow_resume;
+    std::size_t shadow_resume_entries;
+    std::size_t shadow_resume_records;
+
+    // native bytes of the body, so a resume inside it is not a native transfer
+    const std::uint8_t* native_coverage;
+    std::size_t native_coverage_size;
+
     // TODO: import and native-call tables, escape spans, paged bytecode, FXSAVE area,
     // region handoff and binding tokens, environment cadence
 };
@@ -229,6 +271,16 @@ inline constexpr std::size_t RVM_CTX_MEMORY_SIZE_OFFSET =
     offsetof(RvmContext, memory_size);
 inline constexpr std::size_t RVM_CTX_FAULT_CODE_OFFSET =
     offsetof(RvmContext, fault_code);
+inline constexpr std::size_t RVM_CTX_SHADOW_TABLE_OFFSET =
+    offsetof(RvmContext, shadow_table);
+inline constexpr std::size_t RVM_CTX_SHADOW_TABLE_RECORDS_OFFSET =
+    offsetof(RvmContext, shadow_table_records);
+inline constexpr std::size_t RVM_CTX_SHADOW_RESUME_OFFSET =
+    offsetof(RvmContext, shadow_resume);
+inline constexpr std::size_t RVM_CTX_SHADOW_RESUME_ENTRIES_OFFSET =
+    offsetof(RvmContext, shadow_resume_entries);
+inline constexpr std::size_t RVM_CTX_SHADOW_RESUME_RECORDS_OFFSET =
+    offsetof(RvmContext, shadow_resume_records);
 inline constexpr std::size_t RVM_CTX_SIZE = sizeof(RvmContext);
 
 static_assert(RVM_CTX_VFLAGS_OFFSET == RVM_CTX_VREG_OFFSET + sizeof(RvmContext::vreg),
@@ -237,6 +289,15 @@ static_assert(RVM_CTX_BCSIZE_OFFSET == RVM_CTX_BYTECODE_OFFSET + sizeof(void*),
               "bc_size follows the bytecode pointer");
 static_assert(RVM_CTX_VIP_OFFSET == RVM_CTX_BCSIZE_OFFSET + sizeof(std::size_t),
               "vip follows bc_size");
+static_assert(RVM_CTX_SHADOW_TABLE_RECORDS_OFFSET ==
+                  RVM_CTX_SHADOW_TABLE_OFFSET + sizeof(void*),
+              "the shadow table count follows its pointer");
+static_assert(RVM_CTX_SHADOW_RESUME_OFFSET ==
+                  RVM_CTX_SHADOW_TABLE_RECORDS_OFFSET + sizeof(std::size_t),
+              "the resume map follows the shadow table");
+static_assert(RVM_CTX_SHADOW_RESUME_RECORDS_OFFSET ==
+                  RVM_CTX_SHADOW_RESUME_ENTRIES_OFFSET + sizeof(std::size_t),
+              "the resume record count follows its entry count");
 
 // Instruction builders
 inline RvmInstruction make_insn(std::uint8_t op, std::uint8_t dst = 0,
@@ -286,37 +347,90 @@ inline std::int32_t insn_rel32(const RvmInstruction& insn) noexcept {
 inline std::size_t insn_size(const RvmInstruction&) noexcept { return 16; }
 
 // Flag helpers
-inline void set_logical_flags(RvmContext* c, std::uint64_t result) noexcept {
-    c->vflags &= ~(RVM_VF_ZF | RVM_VF_SF | RVM_VF_CF | RVM_VF_OF);
-    if (result == 0) c->vflags |= RVM_VF_ZF;
-    if ((result & (1ULL << 63)) != 0) c->vflags |= RVM_VF_SF;
+inline void set_arithmetic_flags(RvmContext* c, std::uint64_t result,
+                                 bool carry, bool overflow,
+                                 std::uint8_t size_flag) noexcept {
+    const std::uint64_t mask = rvm_size_mask(size_flag);
+    const std::uint64_t sign = rvm_size_sign_mask(size_flag);
+    std::uint64_t flags = 0;
+    if ((result & mask) == 0) flags |= RVM_VF_ZF;
+    if ((result & sign) != 0) flags |= RVM_VF_SF;
+    if (carry) flags |= RVM_VF_CF;
+    if (overflow) flags |= RVM_VF_OF;
+    c->vflags = flags;
 }
 
-// TODO: fold the size mask into every flag computation, not just the writeback
+inline void set_logical_flags(RvmContext* c, std::uint64_t result,
+                              std::uint8_t size_flag) noexcept {
+    set_arithmetic_flags(c, result, false, false, size_flag);
+}
+
 inline void set_add_flags(RvmContext* c, std::uint64_t a, std::uint64_t b,
-                          std::uint64_t result) noexcept {
-    c->vflags &= ~(RVM_VF_ZF | RVM_VF_SF | RVM_VF_CF | RVM_VF_OF);
-    if (result == 0) c->vflags |= RVM_VF_ZF;
-    if ((result & (1ULL << 63)) != 0) c->vflags |= RVM_VF_SF;
-    if (result < a) c->vflags |= RVM_VF_CF;
-    if (((a ^ result) & (b ^ result) & (1ULL << 63)) != 0) c->vflags |= RVM_VF_OF;
+                          std::uint64_t result, std::uint8_t size_flag) noexcept {
+    const std::uint64_t mask = rvm_size_mask(size_flag);
+    const std::uint64_t sign = rvm_size_sign_mask(size_flag);
+    const std::uint64_t ua = a & mask;
+    const std::uint64_t ub = b & mask;
+    const bool carry = (mask - ua) < ub;
+    const bool overflow = ((~(a ^ b) & (a ^ result)) & sign) != 0;
+    set_arithmetic_flags(c, result, carry, overflow, size_flag);
 }
 
 inline void set_sub_flags(RvmContext* c, std::uint64_t a, std::uint64_t b,
-                          std::uint64_t result) noexcept {
-    c->vflags &= ~(RVM_VF_ZF | RVM_VF_SF | RVM_VF_CF | RVM_VF_OF);
-    if (result == 0) c->vflags |= RVM_VF_ZF;
-    if ((result & (1ULL << 63)) != 0) c->vflags |= RVM_VF_SF;
-    if (a < b) c->vflags |= RVM_VF_CF;
-    if (((a ^ b) & (a ^ result) & (1ULL << 63)) != 0) c->vflags |= RVM_VF_OF;
+                          std::uint64_t result, std::uint8_t size_flag) noexcept {
+    const std::uint64_t mask = rvm_size_mask(size_flag);
+    const std::uint64_t sign = rvm_size_sign_mask(size_flag);
+    const bool carry = (a & mask) < (b & mask);
+    const bool overflow = (((a ^ b) & (a ^ result)) & sign) != 0;
+    set_arithmetic_flags(c, result, carry, overflow, size_flag);
 }
 
 inline void set_shift_flags(RvmContext* c, std::uint64_t result,
-                            std::uint64_t shifted_out) noexcept {
-    c->vflags &= ~(RVM_VF_ZF | RVM_VF_SF | RVM_VF_CF);
-    if (result == 0) c->vflags |= RVM_VF_ZF;
-    if ((result & (1ULL << 63)) != 0) c->vflags |= RVM_VF_SF;
-    if ((shifted_out & 1ULL) != 0) c->vflags |= RVM_VF_CF;
+                            bool carry_out,
+                            std::uint8_t size_flag) noexcept {
+    set_arithmetic_flags(c, result, carry_out, false, size_flag);
+}
+
+inline void set_inc_flags(RvmContext* c, std::uint64_t a, std::uint64_t b,
+                          std::uint64_t result, std::uint8_t size_flag) noexcept {
+    const bool old_cf = (c->vflags & RVM_VF_CF) != 0;
+    set_add_flags(c, a, b, result, size_flag);
+    if (old_cf) c->vflags |= RVM_VF_CF;
+    else c->vflags &= ~RVM_VF_CF;
+}
+
+inline void set_dec_flags(RvmContext* c, std::uint64_t a, std::uint64_t b,
+                          std::uint64_t result, std::uint8_t size_flag) noexcept {
+    const bool old_cf = (c->vflags & RVM_VF_CF) != 0;
+    set_sub_flags(c, a, b, result, size_flag);
+    if (old_cf) c->vflags |= RVM_VF_CF;
+    else c->vflags &= ~RVM_VF_CF;
+}
+
+// every compare branch reads the same three bits, so one table serves them all
+inline bool rvm_branch_taken(std::uint64_t vflags, std::uint8_t opcode) noexcept {
+    const bool zf = (vflags & RVM_VF_ZF) != 0;
+    const bool cf = (vflags & RVM_VF_CF) != 0;
+    const bool sf = (vflags & RVM_VF_SF) != 0;
+    const bool of = (vflags & RVM_VF_OF) != 0;
+    switch (opcode) {
+    case RVM_JZ:  return zf;
+    case RVM_JNZ: return !zf;
+    case RVM_JB:  return cf;
+    case RVM_JNB: return !cf;
+    case RVM_JA:  return !cf && !zf;
+    case RVM_JNA: return cf || zf;
+    case RVM_JL:  return sf != of;
+    case RVM_JGE: return sf == of;
+    case RVM_JG:  return !zf && sf == of;
+    case RVM_JLE: return zf || sf != of;
+    default:      return true;  // jmp and call always transfer
+    }
+}
+
+// slot order keeps the branches together, so the range test stands for the set
+inline bool rvm_is_branch(std::uint8_t opcode) noexcept {
+    return opcode >= RVM_JMP && opcode <= RVM_CALL;
 }
 
 // PRNG step over the context entropy seed
@@ -404,8 +518,9 @@ inline bool rvm_guest_alloc(RvmContext* ctx, std::uint64_t size,
 }
 
 // Fault and result plumbing
+// the first fault wins, so a staged resume marker survives the stop that follows it
 inline void rvm_set_fault(RvmContext* ctx, RvmFaultCode code) noexcept {
-    if (ctx) ctx->fault_code = code;
+    if (ctx && ctx->fault_code == RvmFaultCode::None) ctx->fault_code = code;
 }
 
 inline bool rvm_validate(const RvmContext* ctx) noexcept {
@@ -442,14 +557,276 @@ inline bool vm_pop(RvmContext* c, std::uint64_t& out) noexcept {
     return true;
 }
 
-// A refused translated access is the one guest exception the VM raises itself. Hand it to the guest handler when the region published a shadow frame
+// both published tables carry their own length, so a read never runs past the blob
+inline std::uint32_t rvm_shadow_read_u32(const std::uint8_t* p) noexcept {
+    return static_cast<std::uint32_t>(p[0]) |
+           (static_cast<std::uint32_t>(p[1]) << 8) |
+           (static_cast<std::uint32_t>(p[2]) << 16) |
+           (static_cast<std::uint32_t>(p[3]) << 24);
+}
+
+inline std::size_t rvm_shadow_table_bytes(std::uint32_t count) noexcept {
+    return RVM_SHADOW_TABLE_HEADER +
+           static_cast<std::size_t>(count) * RVM_SHADOW_TABLE_RECORD;
+}
+
+inline std::size_t rvm_shadow_resume_bytes(std::uint32_t entries) noexcept {
+    return RVM_SHADOW_RESUME_HEADER +
+           static_cast<std::size_t>(entries) * RVM_SHADOW_RESUME_ENTRY;
+}
+
+struct RvmShadowRecord {
+    std::uint32_t begin_rva = 0;
+    std::uint32_t end_rva = 0;
+    std::uint32_t unwind_rva = 0;
+};
+
+struct RvmShadowResumeEntry {
+    std::uint32_t guest_rva = 0;
+    std::uint32_t record = 0;
+};
+
+inline RvmShadowRecord rvm_shadow_record_from_bytes(const std::uint8_t* p) noexcept {
+    RvmShadowRecord record;
+    record.begin_rva = rvm_shadow_read_u32(p);
+    record.end_rva = rvm_shadow_read_u32(p + 4);
+    record.unwind_rva = rvm_shadow_read_u32(p + 8);
+    return record;
+}
+
+inline RvmShadowResumeEntry rvm_shadow_resume_from_bytes(const std::uint8_t* p) noexcept {
+    RvmShadowResumeEntry entry;
+    entry.guest_rva = rvm_shadow_read_u32(p);
+    entry.record = rvm_shadow_read_u32(p + 4);
+    return entry;
+}
+
+// the table names guest ranges, so a fault is covered only inside a recorded range
+inline bool rvm_shadow_table_valid(const std::uint8_t* table, std::size_t size,
+                                   std::uint32_t image_size, std::uint32_t* count,
+                                   const char** reason = nullptr) noexcept {
+    const auto refuse = [&](const char* why) {
+        if (reason) *reason = why;
+        if (count) *count = 0;
+        return false;
+    };
+    if (count) *count = 0;
+    if (table == nullptr) return refuse("no shadow table");
+    if (size < RVM_SHADOW_TABLE_HEADER) return refuse("shadow table header truncated");
+    if (rvm_shadow_read_u32(table) != RVM_SHADOW_TABLE_MAGIC)
+        return refuse("shadow table magic mismatch");
+    if (rvm_shadow_read_u32(table + 4) != RVM_SHADOW_TABLE_VERSION)
+        return refuse("shadow table version mismatch");
+    const std::uint32_t records = rvm_shadow_read_u32(table + 8);
+    if (rvm_shadow_read_u32(table + 12) != 0)
+        return refuse("shadow table reserved word is not zero");
+    if (records > RVM_SHADOW_TABLE_MAX)
+        return refuse("shadow table holds too many records");
+    if (size != rvm_shadow_table_bytes(records))
+        return refuse("shadow table size does not match its count");
+
+    std::uint32_t previous_end = 0;
+    for (std::uint32_t i = 0; i < records; ++i) {
+        const RvmShadowRecord record = rvm_shadow_record_from_bytes(
+            table + RVM_SHADOW_TABLE_HEADER + i * RVM_SHADOW_TABLE_RECORD);
+        if (record.begin_rva >= record.end_rva)
+            return refuse("shadow record range does not ascend");
+        if (record.end_rva > image_size)
+            return refuse("shadow record leaves the published image");
+        if (record.begin_rva < previous_end)
+            return refuse("shadow records are unsorted or overlap");
+        if ((record.unwind_rva & 3u) != 0)
+            return refuse("unwind record is not 4-byte aligned");
+        if (record.unwind_rva < 4 || record.unwind_rva >= image_size)
+            return refuse("unwind record leaves the published image");
+        previous_end = record.end_rva;
+    }
+    if (count) *count = records;
+    if (reason) *reason = nullptr;
+    return true;
+}
+
+inline bool rvm_shadow_table_find(const std::uint8_t* table, std::size_t size,
+                                  std::uint32_t image_size, std::uint32_t guest_rva,
+                                  std::uint32_t& index,
+                                  const char** reason = nullptr) noexcept {
+    std::uint32_t count = 0;
+    if (!rvm_shadow_table_valid(table, size, image_size, &count, reason)) return false;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const RvmShadowRecord record = rvm_shadow_record_from_bytes(
+            table + RVM_SHADOW_TABLE_HEADER + i * RVM_SHADOW_TABLE_RECORD);
+        if (guest_rva >= record.begin_rva && guest_rva < record.end_rva) {
+            index = i;
+            if (reason) *reason = nullptr;
+            return true;
+        }
+    }
+    if (reason) *reason = "no shadow record covers the fault address";
+    return false;
+}
+
+// the map is a boundary list, not a decoder: an entry exists only where the rewriter
+// emitted a record, so a hole is a resume the interpreter cannot take
+inline bool rvm_shadow_resume_map_valid(const std::uint8_t* map, std::size_t size,
+                                        std::uint32_t image_size,
+                                        std::uint32_t* entries,
+                                        std::uint32_t* records,
+                                        const char** reason = nullptr) noexcept {
+    const auto refuse = [&](const char* why) {
+        if (reason) *reason = why;
+        if (entries) *entries = 0;
+        if (records) *records = 0;
+        return false;
+    };
+    if (entries) *entries = 0;
+    if (records) *records = 0;
+    if (map == nullptr) return refuse("no shadow resume map");
+    if (size < RVM_SHADOW_RESUME_HEADER)
+        return refuse("shadow resume map header truncated");
+    if (rvm_shadow_read_u32(map) != RVM_SHADOW_RESUME_MAGIC)
+        return refuse("shadow resume map magic mismatch");
+    if (rvm_shadow_read_u32(map + 4) != RVM_SHADOW_RESUME_VERSION)
+        return refuse("shadow resume map version mismatch");
+    const std::uint32_t count = rvm_shadow_read_u32(map + 8);
+    const std::uint32_t instructions = rvm_shadow_read_u32(map + 12);
+    if (count > RVM_SHADOW_RESUME_MAX)
+        return refuse("shadow resume map holds too many entries");
+    if (size != rvm_shadow_resume_bytes(count))
+        return refuse("shadow resume map size does not match its count");
+    if (count == 0) return refuse("shadow resume map is empty");
+    if (instructions == 0) return refuse("shadow resume map names no instruction");
+
+    std::uint32_t previous = 0;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const RvmShadowResumeEntry entry = rvm_shadow_resume_from_bytes(
+            map + RVM_SHADOW_RESUME_HEADER + i * RVM_SHADOW_RESUME_ENTRY);
+        if (entry.guest_rva >= image_size)
+            return refuse("shadow resume entry leaves the published image");
+        if (i != 0 && entry.guest_rva <= previous)
+            return refuse("shadow resume entries are unsorted");
+        if (entry.record >= instructions)
+            return refuse("shadow resume entry leaves the bytecode stream");
+        previous = entry.guest_rva;
+    }
+    if (entries) *entries = count;
+    if (records) *records = instructions;
+    if (reason) *reason = nullptr;
+    return true;
+}
+
+// only a recorded address is a resume point: an address inside a translated instruction
+// has no record of its own, so it is refused rather than rounded to a neighbour
+inline bool rvm_shadow_resume_lookup(const std::uint8_t* map, std::size_t size,
+                                    std::uint32_t image_size, std::uint32_t resume_rva,
+                                    std::uint32_t& record,
+                                    const char** reason = nullptr) noexcept {
+    record = 0;
+    std::uint32_t count = 0;
+    if (!rvm_shadow_resume_map_valid(map, size, image_size, &count, nullptr, reason))
+        return false;
+
+    std::uint32_t low = 0;
+    std::uint32_t high = count;
+    while (low < high) {
+        const std::uint32_t middle = low + (high - low) / 2;
+        const RvmShadowResumeEntry entry = rvm_shadow_resume_from_bytes(
+            map + RVM_SHADOW_RESUME_HEADER + middle * RVM_SHADOW_RESUME_ENTRY);
+        if (entry.guest_rva == resume_rva) {
+            record = entry.record;
+            if (reason) *reason = nullptr;
+            return true;
+        }
+        if (entry.guest_rva < resume_rva)
+            low = middle + 1;
+        else
+            high = middle;
+    }
+    if (reason) *reason = "the resume address is not an instruction boundary";
+    return false;
+}
+
+// the body holds the stub's jump, so an address inside it has no native instruction
+inline bool rvm_shadow_resume_inside_body(const RvmContext* ctx,
+                                          std::uint32_t guest_rva) noexcept {
+    if (!ctx || ctx->native_coverage == nullptr || ctx->native_coverage_size == 0)
+        return false;
+    const std::uint64_t coverage =
+        reinterpret_cast<std::uint64_t>(ctx->native_coverage);
+    if (coverage < ctx->image_base) return false;
+    const std::uint64_t begin = coverage - ctx->image_base;
+    return guest_rva >= begin &&
+           static_cast<std::uint64_t>(guest_rva) - begin < ctx->native_coverage_size;
+}
+
+// point the interpreter at the record the published map names for this address
+inline bool rvm_shadow_resume_stage(RvmContext* ctx, std::uint32_t guest_rva,
+                                    const char** reason = nullptr) noexcept {
+    const auto refuse = [&](const char* why) {
+        if (reason) *reason = why;
+        return false;
+    };
+    if (!ctx || ctx->shadow_resume == nullptr || ctx->shadow_resume_entries == 0)
+        return refuse("the region published no shadow resume map");
+
+    const std::size_t size = rvm_shadow_resume_bytes(
+        static_cast<std::uint32_t>(ctx->shadow_resume_entries));
+    std::uint32_t record = 0;
+    if (!rvm_shadow_resume_lookup(ctx->shadow_resume, size,
+                                 static_cast<std::uint32_t>(ctx->image_size),
+                                 guest_rva, record, reason))
+        return false;
+    if (record >= ctx->shadow_resume_records)
+        return refuse("the resume record leaves the published stream");
+
+    const std::uint64_t offset = RVM_BYTECODE_HEADER_BYTES +
+        static_cast<std::uint64_t>(record) * sizeof(RvmInstruction);
+    if (ctx->bc_size == 0 || offset >= ctx->bc_size ||
+        ctx->bc_size - offset < sizeof(RvmInstruction))
+        return refuse("the resume record leaves the bytecode stream");
+    ctx->vip = static_cast<std::size_t>(offset);
+    ctx->fault_code = RvmFaultCode::ShadowResumed;
+    if (reason) *reason = nullptr;
+    return true;
+}
+
+// what delivery does with a handler that answered continue-execution: a resume inside
+// the body becomes a record, an address outside it stays a native transfer
+inline bool rvm_shadow_resume_requested(RvmContext* ctx,
+                                        std::uint64_t resume_address) noexcept {
+    if (!ctx || ctx->image_base == 0 || ctx->image_size == 0) return false;
+    if (resume_address < ctx->image_base) return false;
+    const std::uint64_t offset = resume_address - ctx->image_base;
+    if (offset >= ctx->image_size) return false;
+    const std::uint32_t resume_rva = static_cast<std::uint32_t>(offset);
+    if (!rvm_shadow_resume_inside_body(ctx, resume_rva)) return false;
+    const char* why = nullptr;
+    if (!rvm_shadow_resume_stage(ctx, resume_rva, &why)) {
+        ctx->fault_code = RvmFaultCode::ShadowResumeRefused;
+        return false;
+    }
+    return true;
+}
+
+// TODO: build the CONTEXT, call the handler through RtlVirtualUnwind and
+// RtlRestoreContext, then adopt the registers it leaves; needs windows.h, so this
+// stand-in only reports that delivery is unavailable
+inline bool rvm_shadow_deliver_fault(RvmContext* ctx, std::uint32_t exception_code) noexcept {
+    (void)exception_code;
+    if (!ctx || ctx->shadow_table == nullptr || ctx->shadow_table_records == 0)
+        return false;
+    rvm_set_fault(ctx, RvmFaultCode::ShadowHandlerRefused);
+    return false;
+}
+
+// a refused translated access is the one guest exception the VM raises itself
 inline void rvm_shadow_refused_access(RvmContext* ctx) noexcept {
     if (!ctx) return;
     if (ctx->shadow_table == nullptr || ctx->shadow_table_records == 0) {
         rvm_set_fault(ctx, RvmFaultCode::ShadowHandlerMissing);
         return;
     }
-    rvm_set_fault(ctx, RvmFaultCode::ShadowHandlerRefused);
+    if (!rvm_shadow_deliver_fault(ctx, RVM_SHADOW_EXCEPTION_ACCESS_VIOLATION))
+        rvm_set_fault(ctx, RvmFaultCode::ShadowHandlerRefused);
 }
 
 // Memory operands
@@ -457,7 +834,7 @@ inline bool vm_read_mem(RvmContext* ctx, const RvmInstruction& insn,
                         std::uint64_t& value) noexcept {
     if (!ctx) return false;
     const std::uint64_t addr = rvm_effective_address(ctx, insn.src, insn.imm32);
-    const int width = rvm_operand_width(insn.flags);
+    const int width = rvm_operand_width(insn.flags) / 8;
     if (!rvm_memory_access_allowed(ctx, addr, static_cast<std::uint64_t>(width), false)) {
         rvm_shadow_refused_access(ctx);
         return false;
@@ -472,7 +849,7 @@ inline bool vm_write_mem(RvmContext* ctx, const RvmInstruction& insn,
                          std::uint64_t value) noexcept {
     if (!ctx) return false;
     const std::uint64_t addr = rvm_effective_address(ctx, insn.dst, insn.imm32);
-    const int width = rvm_operand_width(insn.flags);
+    const int width = rvm_operand_width(insn.flags) / 8;
     if (!rvm_memory_access_allowed(ctx, addr, static_cast<std::uint64_t>(width), true)) {
         rvm_shadow_refused_access(ctx);
         return false;
@@ -483,8 +860,41 @@ inline bool vm_write_mem(RvmContext* ctx, const RvmInstruction& insn,
 
 inline constexpr std::uint64_t RVM_DEFAULT_STEP_BUDGET = 1ULL << 24;
 
+inline bool rvm_signed_mul_overflow(std::uint64_t a, std::uint64_t b,
+                                    std::uint8_t size_flag) noexcept {
+    const int width = rvm_operand_width(size_flag);
+    const std::uint64_t mask = rvm_size_mask(size_flag);
+    const std::uint64_t sign = rvm_size_sign_mask(size_flag);
+    auto sign_extend = [mask, sign](std::uint64_t value) noexcept -> std::int64_t {
+        value &= mask;
+        if ((value & sign) != 0) value |= ~mask;
+        return static_cast<std::int64_t>(value);
+    };
+    const std::int64_t sa = sign_extend(a);
+    const std::int64_t sb = sign_extend(b);
+    if (width < 64) {
+        const std::int64_t product = sa * sb;
+        const std::int64_t min_value = -(INT64_C(1) << (width - 1));
+        const std::int64_t max_value = (INT64_C(1) << (width - 1)) - 1;
+        return product < min_value || product > max_value;
+    }
+#if defined(_MSC_VER) && defined(_M_X64)
+    std::int64_t high = 0;
+    const std::int64_t low = _mul128(sa, sb, &high);
+    return high != (low < 0 ? -1 : 0);
+#else
+    const __int128 product = static_cast<__int128>(sa) *
+                             static_cast<__int128>(sb);
+    return product < static_cast<__int128>(INT64_MIN) ||
+           product > static_cast<__int128>(INT64_MAX);
+#endif
+}
+
 inline std::uint64_t rvm_execute_body(RvmContext* ctx) {
     constexpr std::size_t kInsn = sizeof(RvmInstruction);
+    // a staged resume is spent as soon as the interpreter runs again
+    if (ctx->fault_code == RvmFaultCode::ShadowResumed)
+        ctx->fault_code = RvmFaultCode::None;
     const std::uint64_t budget = ctx->step_budget_override != 0
         ? ctx->step_budget_override : RVM_DEFAULT_STEP_BUDGET;
     std::uint64_t steps = 0;
@@ -500,6 +910,8 @@ inline std::uint64_t rvm_execute_body(RvmContext* ctx) {
             rvm_set_fault(ctx, RvmFaultCode::InvalidBytecode);
             return rvm_finish(ctx);
         }
+        const std::uint64_t mask = rvm_size_mask(insn.flags);
+        const int width = rvm_operand_width(insn.flags);
         switch (insn.opcode) {
         case RVM_NOP:
             break;
@@ -511,16 +923,34 @@ inline std::uint64_t rvm_execute_body(RvmContext* ctx) {
             const std::uint64_t value = (insn.flags & RVM_F_IMM64) != 0
                 ? insn_imm64(insn)
                 : static_cast<std::uint64_t>(static_cast<std::int64_t>(insn.imm32));
+            ctx->vreg[insn.dst] = (insn.flags & RVM_F_IMM64) != 0
+                ? value
+                : rvm_apply_size_result(ctx->vreg[insn.dst], value, insn.flags);
+            break;
+        }
+        case RVM_MOV_RM: {
+            std::uint64_t value = 0;
+            if (!vm_read_mem(ctx, insn, value)) return rvm_finish(ctx);
             ctx->vreg[insn.dst] = rvm_apply_size_result(
                 ctx->vreg[insn.dst], value, insn.flags);
             break;
         }
+        case RVM_MOV_MR:
+            if (!vm_write_mem(ctx, insn, ctx->vreg[insn.src]))
+                return rvm_finish(ctx);
+            break;
+        case RVM_MOV_RF:
+            ctx->vreg[insn.dst] = ctx->vflags;
+            break;
+        case RVM_MOV_FR:
+            ctx->vflags = ctx->vreg[insn.src];
+            break;
         case RVM_ADD: {
             const std::uint64_t a = ctx->vreg[insn.dst];
             const std::uint64_t b = ctx->vreg[insn.src];
             const std::uint64_t result = a + b;
             ctx->vreg[insn.dst] = rvm_apply_size_result(a, result, insn.flags);
-            set_add_flags(ctx, a, b, result);
+            set_add_flags(ctx, a, b, result, insn.flags);
             break;
         }
         case RVM_SUB: {
@@ -528,27 +958,224 @@ inline std::uint64_t rvm_execute_body(RvmContext* ctx) {
             const std::uint64_t b = ctx->vreg[insn.src];
             const std::uint64_t result = a - b;
             ctx->vreg[insn.dst] = rvm_apply_size_result(a, result, insn.flags);
-            set_sub_flags(ctx, a, b, result);
+            set_sub_flags(ctx, a, b, result, insn.flags);
             break;
         }
-        case RVM_AND:
-            ctx->vreg[insn.dst] &= ctx->vreg[insn.src];
-            set_logical_flags(ctx, ctx->vreg[insn.dst]);
+        case RVM_MUL: {
+            const std::uint64_t a = ctx->vreg[insn.dst] & mask;
+            const std::uint64_t b = ctx->vreg[insn.src] & mask;
+            const std::uint64_t result = a * b;
+            bool cf_of = false;
+            if ((insn.flags & RVM_F_SIGNED) != 0) {
+                cf_of = rvm_signed_mul_overflow(a, b, insn.flags);
+            } else if (width == 64) {
+#if defined(_MSC_VER) && defined(_M_X64)
+                std::uint64_t high = 0;
+                (void)_umul128(a, b, &high);
+                cf_of = high != 0;
+#else
+                const unsigned __int128 product =
+                    static_cast<unsigned __int128>(a) * b;
+                cf_of = static_cast<std::uint64_t>(product >> 64) != 0;
+#endif
+            } else {
+                cf_of = (result & ~mask) != 0;
+            }
+            ctx->vreg[insn.dst] = rvm_apply_size_result(
+                ctx->vreg[insn.dst], result, insn.flags);
+            set_arithmetic_flags(ctx, result, cf_of, cf_of, insn.flags);
             break;
-        case RVM_OR:
-            ctx->vreg[insn.dst] |= ctx->vreg[insn.src];
-            set_logical_flags(ctx, ctx->vreg[insn.dst]);
+        }
+        case RVM_DIV: {
+            const std::uint64_t divisor = ctx->vreg[insn.src] & mask;
+            if (divisor == 0) {
+                rvm_set_fault(ctx, RvmFaultCode::InvalidBytecode);
+                return rvm_finish(ctx);
+            }
+            const std::uint64_t result =
+                (ctx->vreg[insn.dst] & mask) / divisor;
+            ctx->vreg[insn.dst] = rvm_apply_size_result(
+                ctx->vreg[insn.dst], result, insn.flags);
+            // x86 DIV leaves the flags undefined; do not touch vflags
             break;
-        case RVM_XOR:
-            ctx->vreg[insn.dst] ^= ctx->vreg[insn.src];
-            set_logical_flags(ctx, ctx->vreg[insn.dst]);
+        }
+        case RVM_MOD: {
+            const std::uint64_t divisor = ctx->vreg[insn.src] & mask;
+            if (divisor == 0) {
+                rvm_set_fault(ctx, RvmFaultCode::InvalidBytecode);
+                return rvm_finish(ctx);
+            }
+            const std::uint64_t result =
+                (ctx->vreg[insn.dst] & mask) % divisor;
+            ctx->vreg[insn.dst] = rvm_apply_size_result(
+                ctx->vreg[insn.dst], result, insn.flags);
+            // x86 DIV leaves the flags undefined; do not touch vflags
             break;
+        }
+        case RVM_AND: {
+            const std::uint64_t a = ctx->vreg[insn.dst];
+            const std::uint64_t result = a & ctx->vreg[insn.src];
+            ctx->vreg[insn.dst] = rvm_apply_size_result(a, result, insn.flags);
+            set_logical_flags(ctx, result, insn.flags);
+            break;
+        }
+        case RVM_OR: {
+            const std::uint64_t a = ctx->vreg[insn.dst];
+            const std::uint64_t result = a | ctx->vreg[insn.src];
+            ctx->vreg[insn.dst] = rvm_apply_size_result(a, result, insn.flags);
+            set_logical_flags(ctx, result, insn.flags);
+            break;
+        }
+        case RVM_XOR: {
+            const std::uint64_t a = ctx->vreg[insn.dst];
+            const std::uint64_t result = a ^ ctx->vreg[insn.src];
+            ctx->vreg[insn.dst] = rvm_apply_size_result(a, result, insn.flags);
+            set_logical_flags(ctx, result, insn.flags);
+            break;
+        }
+        case RVM_SHL: {
+            const std::uint64_t count_mask = (width == 64) ? 63u : 31u;
+            const std::uint64_t a = ctx->vreg[insn.dst] & mask;
+            const std::uint64_t shift = ctx->vreg[insn.src] & count_mask;
+            if (shift == 0) break;
+            std::uint64_t result = a;
+            bool cf = false;
+            if (shift < static_cast<std::uint64_t>(width)) {
+                result = (a << shift) & mask;
+                cf = ((a >> (width - static_cast<int>(shift))) & 1) != 0;
+            } else {
+                result = 0;
+                cf = false;
+            }
+            ctx->vreg[insn.dst] = rvm_apply_size_result(
+                ctx->vreg[insn.dst], result, insn.flags);
+            set_shift_flags(ctx, result, cf, insn.flags);
+            break;
+        }
+        case RVM_SHR: {
+            const std::uint64_t count_mask = (width == 64) ? 63u : 31u;
+            const std::uint64_t a = ctx->vreg[insn.dst] & mask;
+            const std::uint64_t shift = ctx->vreg[insn.src] & count_mask;
+            if (shift == 0) break;
+            std::uint64_t result = a;
+            bool cf = false;
+            if (shift < static_cast<std::uint64_t>(width)) {
+                result = a >> shift;
+                cf = ((a >> (static_cast<int>(shift) - 1)) & 1) != 0;
+            } else {
+                result = 0;
+                cf = false;
+            }
+            ctx->vreg[insn.dst] = rvm_apply_size_result(
+                ctx->vreg[insn.dst], result, insn.flags);
+            set_shift_flags(ctx, result, cf, insn.flags);
+            break;
+        }
+        case RVM_SAR: {
+            const std::uint64_t count_mask = (width == 64) ? 63u : 31u;
+            const std::uint64_t a = ctx->vreg[insn.dst] & mask;
+            const bool sign_bit = ((a >> (width - 1)) & 1) != 0;
+            const std::uint64_t shift = ctx->vreg[insn.src] & count_mask;
+            if (shift == 0) break;
+            std::uint64_t result = a;
+            bool cf = false;
+            if (shift < static_cast<std::uint64_t>(width)) {
+                const std::uint64_t fill = sign_bit ? mask : 0;
+                result = ((a >> shift) |
+                          (fill << (width - static_cast<int>(shift)))) & mask;
+                cf = ((a >> (static_cast<int>(shift) - 1)) & 1) != 0;
+            } else {
+                result = sign_bit ? mask : 0;
+                cf = false;
+            }
+            ctx->vreg[insn.dst] = rvm_apply_size_result(
+                ctx->vreg[insn.dst], result, insn.flags);
+            set_shift_flags(ctx, result, cf, insn.flags);
+            break;
+        }
+        case RVM_ROL: {
+            const std::uint64_t count_mask =
+                (width == 64) ? 63u : static_cast<std::uint64_t>(width - 1);
+            const std::uint64_t a = ctx->vreg[insn.dst] & mask;
+            const std::uint64_t shift =
+                (ctx->vreg[insn.src] & count_mask) % width;
+            const std::uint64_t result = shift != 0
+                ? ((a << shift) | (a >> (width - static_cast<int>(shift)))) & mask
+                : a;
+            ctx->vreg[insn.dst] = rvm_apply_size_result(
+                ctx->vreg[insn.dst], result, insn.flags);
+            if (shift != 0) {
+                const bool cf = (result & 1) != 0;
+                bool of = false;
+                if (shift == 1) {
+                    const bool msb =
+                        (result & rvm_size_sign_mask(insn.flags)) != 0;
+                    of = cf != msb;
+                }
+                set_arithmetic_flags(ctx, result, cf, of, insn.flags);
+            }
+            break;
+        }
+        case RVM_ROR: {
+            const std::uint64_t count_mask =
+                (width == 64) ? 63u : static_cast<std::uint64_t>(width - 1);
+            const std::uint64_t a = ctx->vreg[insn.dst] & mask;
+            const std::uint64_t shift =
+                (ctx->vreg[insn.src] & count_mask) % width;
+            const std::uint64_t result = shift != 0
+                ? ((a >> shift) | (a << (width - static_cast<int>(shift)))) & mask
+                : a;
+            ctx->vreg[insn.dst] = rvm_apply_size_result(
+                ctx->vreg[insn.dst], result, insn.flags);
+            if (shift != 0) {
+                const bool cf = ((result >> (width - 1)) & 1) != 0;
+                bool of = false;
+                if (shift == 1) {
+                    const bool msb = ((result >> (width - 1)) & 1) != 0;
+                    const bool next = ((result >> (width - 2)) & 1) != 0;
+                    of = msb != next;
+                }
+                set_arithmetic_flags(ctx, result, cf, of, insn.flags);
+            }
+            break;
+        }
+        case RVM_NEG: {
+            const std::uint64_t a = ctx->vreg[insn.dst] & mask;
+            const std::uint64_t result = (~a + 1) & mask;
+            const bool overflow = a == rvm_size_sign_mask(insn.flags);
+            ctx->vreg[insn.dst] = rvm_apply_size_result(
+                ctx->vreg[insn.dst], result, insn.flags);
+            set_arithmetic_flags(ctx, result, a != 0, overflow, insn.flags);
+            break;
+        }
+        case RVM_NOT: {
+            const std::uint64_t result = ~ctx->vreg[insn.dst];
+            ctx->vreg[insn.dst] = rvm_apply_size_result(
+                ctx->vreg[insn.dst], result, insn.flags);
+            // x86 NOT does not affect the flags
+            break;
+        }
+        case RVM_INC: {
+            const std::uint64_t a = ctx->vreg[insn.dst];
+            const std::uint64_t result = a + 1;
+            ctx->vreg[insn.dst] = rvm_apply_size_result(a, result, insn.flags);
+            set_inc_flags(ctx, a, 1, result, insn.flags);
+            break;
+        }
+        case RVM_DEC: {
+            const std::uint64_t a = ctx->vreg[insn.dst];
+            const std::uint64_t result = a - 1;
+            ctx->vreg[insn.dst] = rvm_apply_size_result(a, result, insn.flags);
+            set_dec_flags(ctx, a, 1, result, insn.flags);
+            break;
+        }
         case RVM_CMP:
             set_sub_flags(ctx, ctx->vreg[insn.dst], ctx->vreg[insn.src],
-                          ctx->vreg[insn.dst] - ctx->vreg[insn.src]);
+                          ctx->vreg[insn.dst] - ctx->vreg[insn.src], insn.flags);
             break;
         case RVM_TEST:
-            set_logical_flags(ctx, ctx->vreg[insn.dst] & ctx->vreg[insn.src]);
+            set_logical_flags(ctx, ctx->vreg[insn.dst] & ctx->vreg[insn.src],
+                              insn.flags);
             break;
         case RVM_PUSH:
             if (!vm_push(ctx, ctx->vreg[insn.dst])) return rvm_finish(ctx);
@@ -562,14 +1189,18 @@ inline std::uint64_t rvm_execute_body(RvmContext* ctx) {
         case RVM_JMP:
         case RVM_JZ:
         case RVM_JNZ:
+        case RVM_JB:
+        case RVM_JNB:
+        case RVM_JA:
+        case RVM_JNA:
+        case RVM_JL:
+        case RVM_JGE:
+        case RVM_JG:
+        case RVM_JLE:
         case RVM_CALL: {
-            const bool zero = (ctx->vflags & RVM_VF_ZF) != 0;
-            bool take = true;
-            if (insn.opcode == RVM_JZ) take = zero;
-            else if (insn.opcode == RVM_JNZ) take = !zero;
-            const std::int64_t target =
-                static_cast<std::int64_t>(ctx->vip) + insn.imm32;
-            if (take) {
+            if (rvm_branch_taken(ctx->vflags, insn.opcode)) {
+                const std::int64_t target =
+                    static_cast<std::int64_t>(ctx->vip) + insn.imm32;
                 if (target < 0 ||
                     static_cast<std::uint64_t>(target) >= ctx->bc_size ||
                     (static_cast<std::uint64_t>(target) % kInsn) != 0) {
@@ -594,7 +1225,7 @@ inline std::uint64_t rvm_execute_body(RvmContext* ctx) {
         case RVM_HALT:
             return rvm_finish(ctx);
         default:
-            // TODO: the remaining arithmetic and shift opcodes fall here today
+            // TODO: the remaining extended opcodes fall here today
             rvm_set_fault(ctx, RvmFaultCode::InvalidBytecode);
             return rvm_finish(ctx);
         }
@@ -607,7 +1238,18 @@ inline std::uint64_t rvm_execute(RvmContext* ctx) {
         rvm_set_fault(ctx, RvmFaultCode::InvalidContext);
         return rvm_finish(ctx);
     }
-    return rvm_execute_body(ctx);
+    std::uint64_t result = rvm_execute_body(ctx);
+    // a guest handler that named an address inside the region continues here
+    for (std::uint32_t resumed = 0;
+         ctx && ctx->fault_code == RvmFaultCode::ShadowResumed; ++resumed) {
+        if (resumed >= RVM_SHADOW_RESUME_LIMIT) {
+            ctx->fault_code = RvmFaultCode::ShadowResumeRefused;
+            result = rvm_finish(ctx);
+            break;
+        }
+        result = rvm_execute_body(ctx);
+    }
+    return result;
 }
 
 inline std::uint64_t rvm_run(const std::uint8_t* bytecode, std::size_t bc_size,
@@ -620,8 +1262,6 @@ inline std::uint64_t rvm_run(const std::uint8_t* bytecode, std::size_t bc_size,
     return rvm_execute(&ctx);
 }
 
-// TODO: RVM_MUL/DIV/MOD/SHL/SHR/SAR/NEG/NOT/INC/DEC in the loop
-// TODO: RVM_MOV_RM/RVM_MOV_MR through vm_read_mem/vm_write_mem
 // TODO: SIMD sub forms, AES-GCM and HMAC requests, escape spans
 // TODO: native call validation, allowlist checks, argument marshalling
 // TODO: paged bytecode reader and the per-page key chain
