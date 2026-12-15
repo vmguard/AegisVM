@@ -182,10 +182,35 @@ inline void rvm_h_mov_ri(RvmContext& ctx, const RvmInstruction& insn) noexcept {
     const std::uint64_t immediate = (insn.flags & RVM_F_IMM64) != 0
         ? insn_imm64(insn)
         : static_cast<std::uint64_t>(static_cast<std::int64_t>(insn.imm32));
-    const std::uint64_t value =
-        rvm_apply_size_result(ctx.vreg[insn.dst], immediate, insn.flags);
+    const std::uint64_t value = (insn.flags & RVM_F_IMM64) != 0
+        ? immediate
+        : rvm_apply_size_result(ctx.vreg[insn.dst], immediate, insn.flags);
     ctx.vreg[insn.dst] = value;
     RVM_HARDEN_SIDE_EFFECT(&ctx, value);
+}
+
+inline void rvm_h_mov_rm(RvmContext& ctx, const RvmInstruction& insn) noexcept {
+    std::uint64_t value = 0;
+    if (!vm_read_mem(&ctx, insn, value)) return;
+    value = rvm_apply_size_result(ctx.vreg[insn.dst], value, insn.flags);
+    ctx.vreg[insn.dst] = value;
+    RVM_HARDEN_SIDE_EFFECT(&ctx, value);
+}
+
+inline void rvm_h_mov_mr(RvmContext& ctx, const RvmInstruction& insn) noexcept {
+    const std::uint64_t value = ctx.vreg[insn.src];
+    if (!vm_write_mem(&ctx, insn, value)) return;
+    RVM_HARDEN_SIDE_EFFECT(&ctx, value);
+}
+
+inline void rvm_h_mov_rf(RvmContext& ctx, const RvmInstruction& insn) noexcept {
+    ctx.vreg[insn.dst] = ctx.vflags;
+    RVM_HARDEN_SIDE_EFFECT(&ctx, ctx.vflags);
+}
+
+inline void rvm_h_mov_fr(RvmContext& ctx, const RvmInstruction& insn) noexcept {
+    ctx.vflags = ctx.vreg[insn.src];
+    RVM_HARDEN_SIDE_EFFECT(&ctx, ctx.vflags);
 }
 
 inline void rvm_h_add(RvmContext& ctx, const RvmInstruction& insn) noexcept {
@@ -193,7 +218,7 @@ inline void rvm_h_add(RvmContext& ctx, const RvmInstruction& insn) noexcept {
     const std::uint64_t b = ctx.vreg[insn.src];
     const std::uint64_t result = a + b;
     ctx.vreg[insn.dst] = rvm_apply_size_result(a, result, insn.flags);
-    set_add_flags(&ctx, a, b, result);
+    set_add_flags(&ctx, a, b, result, insn.flags);
     RVM_HARDEN_SIDE_EFFECT(&ctx, result);
 }
 
@@ -202,73 +227,276 @@ inline void rvm_h_sub(RvmContext& ctx, const RvmInstruction& insn) noexcept {
     const std::uint64_t b = ctx.vreg[insn.src];
     const std::uint64_t result = a - b;
     ctx.vreg[insn.dst] = rvm_apply_size_result(a, result, insn.flags);
-    set_sub_flags(&ctx, a, b, result);
+    set_sub_flags(&ctx, a, b, result, insn.flags);
+    RVM_HARDEN_SIDE_EFFECT(&ctx, result);
+}
+
+inline void rvm_h_mul(RvmContext& ctx, const RvmInstruction& insn) noexcept {
+    const std::uint64_t mask = rvm_size_mask(insn.flags);
+    const int width = rvm_operand_width(insn.flags);
+    const std::uint64_t a = ctx.vreg[insn.dst] & mask;
+    const std::uint64_t b = ctx.vreg[insn.src] & mask;
+    const std::uint64_t result = a * b;
+    bool cf_of = false;
+    if ((insn.flags & RVM_F_SIGNED) != 0) {
+        cf_of = rvm_signed_mul_overflow(a, b, insn.flags);
+    } else if (width == 64) {
+#if defined(_MSC_VER) && defined(_M_X64)
+        std::uint64_t high = 0;
+        (void)_umul128(a, b, &high);
+        cf_of = high != 0;
+#else
+        const unsigned __int128 product = static_cast<unsigned __int128>(a) * b;
+        cf_of = static_cast<std::uint64_t>(product >> 64) != 0;
+#endif
+    } else {
+        cf_of = (result & ~mask) != 0;
+    }
+    ctx.vreg[insn.dst] = rvm_apply_size_result(
+        ctx.vreg[insn.dst], result, insn.flags);
+    set_arithmetic_flags(&ctx, result, cf_of, cf_of, insn.flags);
+    RVM_HARDEN_SIDE_EFFECT(&ctx, result);
+}
+
+inline void rvm_h_div(RvmContext& ctx, const RvmInstruction& insn) noexcept {
+    const std::uint64_t mask = rvm_size_mask(insn.flags);
+    const std::uint64_t divisor = ctx.vreg[insn.src] & mask;
+    if (divisor == 0) {
+        rvm_set_fault(&ctx, RvmFaultCode::InvalidBytecode);
+        return;
+    }
+    const std::uint64_t result =
+        (ctx.vreg[insn.dst] & mask) / divisor;
+    ctx.vreg[insn.dst] = rvm_apply_size_result(
+        ctx.vreg[insn.dst], result, insn.flags);
+    RVM_HARDEN_SIDE_EFFECT(&ctx, result);
+}
+
+inline void rvm_h_mod(RvmContext& ctx, const RvmInstruction& insn) noexcept {
+    const std::uint64_t mask = rvm_size_mask(insn.flags);
+    const std::uint64_t divisor = ctx.vreg[insn.src] & mask;
+    if (divisor == 0) {
+        rvm_set_fault(&ctx, RvmFaultCode::InvalidBytecode);
+        return;
+    }
+    const std::uint64_t result =
+        (ctx.vreg[insn.dst] & mask) % divisor;
+    ctx.vreg[insn.dst] = rvm_apply_size_result(
+        ctx.vreg[insn.dst], result, insn.flags);
     RVM_HARDEN_SIDE_EFFECT(&ctx, result);
 }
 
 inline void rvm_h_and(RvmContext& ctx, const RvmInstruction& insn) noexcept {
     const std::uint64_t result = ctx.vreg[insn.dst] & ctx.vreg[insn.src];
     ctx.vreg[insn.dst] = rvm_apply_size_result(ctx.vreg[insn.dst], result, insn.flags);
-    set_logical_flags(&ctx, result);
+    set_logical_flags(&ctx, result, insn.flags);
     RVM_HARDEN_SIDE_EFFECT(&ctx, result);
 }
 
 inline void rvm_h_or(RvmContext& ctx, const RvmInstruction& insn) noexcept {
     const std::uint64_t result = ctx.vreg[insn.dst] | ctx.vreg[insn.src];
     ctx.vreg[insn.dst] = rvm_apply_size_result(ctx.vreg[insn.dst], result, insn.flags);
-    set_logical_flags(&ctx, result);
+    set_logical_flags(&ctx, result, insn.flags);
     RVM_HARDEN_SIDE_EFFECT(&ctx, result);
 }
 
 inline void rvm_h_xor(RvmContext& ctx, const RvmInstruction& insn) noexcept {
     const std::uint64_t result = ctx.vreg[insn.dst] ^ ctx.vreg[insn.src];
     ctx.vreg[insn.dst] = rvm_apply_size_result(ctx.vreg[insn.dst], result, insn.flags);
-    set_logical_flags(&ctx, result);
+    set_logical_flags(&ctx, result, insn.flags);
     RVM_HARDEN_SIDE_EFFECT(&ctx, result);
 }
 
 inline void rvm_h_shl(RvmContext& ctx, const RvmInstruction& insn) noexcept {
-    const unsigned shift = static_cast<unsigned>(ctx.vreg[insn.src] & 63ULL);
-    const std::uint64_t a = ctx.vreg[insn.dst];
-    const std::uint64_t result = a << shift;
-    ctx.vreg[insn.dst] = rvm_apply_size_result(a, result, insn.flags);
-    set_shift_flags(&ctx, result, shift == 0 ? 0 : (a >> (64u - shift)));
+    const std::uint64_t mask = rvm_size_mask(insn.flags);
+    const int width = rvm_operand_width(insn.flags);
+    const std::uint64_t count_mask = (width == 64) ? 63u : 31u;
+    const std::uint64_t a = ctx.vreg[insn.dst] & mask;
+    const std::uint64_t shift = ctx.vreg[insn.src] & count_mask;
+    if (shift == 0) {
+        RVM_HARDEN_SIDE_EFFECT(&ctx, a);
+        return;
+    }
+    std::uint64_t result = a;
+    bool cf = false;
+    if (shift < static_cast<std::uint64_t>(width)) {
+        result = (a << shift) & mask;
+        cf = ((a >> (width - static_cast<int>(shift))) & 1) != 0;
+    } else {
+        result = 0;
+        cf = false;
+    }
+    ctx.vreg[insn.dst] = rvm_apply_size_result(
+        ctx.vreg[insn.dst], result, insn.flags);
+    set_shift_flags(&ctx, result, cf, insn.flags);
     RVM_HARDEN_SIDE_EFFECT(&ctx, result);
 }
 
 inline void rvm_h_shr(RvmContext& ctx, const RvmInstruction& insn) noexcept {
-    const unsigned shift = static_cast<unsigned>(ctx.vreg[insn.src] & 63ULL);
+    const std::uint64_t mask = rvm_size_mask(insn.flags);
+    const int width = rvm_operand_width(insn.flags);
+    const std::uint64_t count_mask = (width == 64) ? 63u : 31u;
+    const std::uint64_t a = ctx.vreg[insn.dst] & mask;
+    const std::uint64_t shift = ctx.vreg[insn.src] & count_mask;
+    if (shift == 0) {
+        RVM_HARDEN_SIDE_EFFECT(&ctx, a);
+        return;
+    }
+    std::uint64_t result = a;
+    bool cf = false;
+    if (shift < static_cast<std::uint64_t>(width)) {
+        result = a >> shift;
+        cf = ((a >> (static_cast<int>(shift) - 1)) & 1) != 0;
+    } else {
+        result = 0;
+        cf = false;
+    }
+    ctx.vreg[insn.dst] = rvm_apply_size_result(
+        ctx.vreg[insn.dst], result, insn.flags);
+    set_shift_flags(&ctx, result, cf, insn.flags);
+    RVM_HARDEN_SIDE_EFFECT(&ctx, result);
+}
+
+inline void rvm_h_sar(RvmContext& ctx, const RvmInstruction& insn) noexcept {
+    const std::uint64_t mask = rvm_size_mask(insn.flags);
+    const int width = rvm_operand_width(insn.flags);
+    const std::uint64_t count_mask = (width == 64) ? 63u : 31u;
+    const std::uint64_t a = ctx.vreg[insn.dst] & mask;
+    const bool sign_bit = ((a >> (width - 1)) & 1) != 0;
+    const std::uint64_t shift = ctx.vreg[insn.src] & count_mask;
+    if (shift == 0) {
+        RVM_HARDEN_SIDE_EFFECT(&ctx, a);
+        return;
+    }
+    std::uint64_t result = a;
+    bool cf = false;
+    if (shift < static_cast<std::uint64_t>(width)) {
+        const std::uint64_t fill = sign_bit ? mask : 0;
+        result = ((a >> shift) |
+                  (fill << (width - static_cast<int>(shift)))) & mask;
+        cf = ((a >> (static_cast<int>(shift) - 1)) & 1) != 0;
+    } else {
+        result = sign_bit ? mask : 0;
+        cf = false;
+    }
+    ctx.vreg[insn.dst] = rvm_apply_size_result(
+        ctx.vreg[insn.dst], result, insn.flags);
+    set_shift_flags(&ctx, result, cf, insn.flags);
+    RVM_HARDEN_SIDE_EFFECT(&ctx, result);
+}
+
+inline void rvm_h_rol(RvmContext& ctx, const RvmInstruction& insn) noexcept {
+    const std::uint64_t mask = rvm_size_mask(insn.flags);
+    const int width = rvm_operand_width(insn.flags);
+    const std::uint64_t count_mask =
+        (width == 64) ? 63u : static_cast<std::uint64_t>(width - 1);
+    const std::uint64_t a = ctx.vreg[insn.dst] & mask;
+    const std::uint64_t shift = (ctx.vreg[insn.src] & count_mask) % width;
+    const std::uint64_t result = shift != 0
+        ? ((a << shift) | (a >> (width - static_cast<int>(shift)))) & mask
+        : a;
+    ctx.vreg[insn.dst] = rvm_apply_size_result(
+        ctx.vreg[insn.dst], result, insn.flags);
+    if (shift != 0) {
+        const bool cf = (result & 1) != 0;
+        bool of = false;
+        if (shift == 1) {
+            const bool msb = (result & rvm_size_sign_mask(insn.flags)) != 0;
+            of = cf != msb;
+        }
+        set_arithmetic_flags(&ctx, result, cf, of, insn.flags);
+    }
+    RVM_HARDEN_SIDE_EFFECT(&ctx, result);
+}
+
+inline void rvm_h_ror(RvmContext& ctx, const RvmInstruction& insn) noexcept {
+    const std::uint64_t mask = rvm_size_mask(insn.flags);
+    const int width = rvm_operand_width(insn.flags);
+    const std::uint64_t count_mask =
+        (width == 64) ? 63u : static_cast<std::uint64_t>(width - 1);
+    const std::uint64_t a = ctx.vreg[insn.dst] & mask;
+    const std::uint64_t shift = (ctx.vreg[insn.src] & count_mask) % width;
+    const std::uint64_t result = shift != 0
+        ? ((a >> shift) | (a << (width - static_cast<int>(shift)))) & mask
+        : a;
+    ctx.vreg[insn.dst] = rvm_apply_size_result(
+        ctx.vreg[insn.dst], result, insn.flags);
+    if (shift != 0) {
+        const bool cf = ((result >> (width - 1)) & 1) != 0;
+        bool of = false;
+        if (shift == 1) {
+            const bool msb = ((result >> (width - 1)) & 1) != 0;
+            const bool next = ((result >> (width - 2)) & 1) != 0;
+            of = msb != next;
+        }
+        set_arithmetic_flags(&ctx, result, cf, of, insn.flags);
+    }
+    RVM_HARDEN_SIDE_EFFECT(&ctx, result);
+}
+
+inline void rvm_h_neg(RvmContext& ctx, const RvmInstruction& insn) noexcept {
+    const std::uint64_t mask = rvm_size_mask(insn.flags);
+    const std::uint64_t a = ctx.vreg[insn.dst] & mask;
+    const std::uint64_t result = (~a + 1) & mask;
+    const bool overflow = a == rvm_size_sign_mask(insn.flags);
+    ctx.vreg[insn.dst] = rvm_apply_size_result(
+        ctx.vreg[insn.dst], result, insn.flags);
+    set_arithmetic_flags(&ctx, result, a != 0, overflow, insn.flags);
+    RVM_HARDEN_SIDE_EFFECT(&ctx, result);
+}
+
+inline void rvm_h_not(RvmContext& ctx, const RvmInstruction& insn) noexcept {
+    const std::uint64_t result = ~ctx.vreg[insn.dst];
+    ctx.vreg[insn.dst] = rvm_apply_size_result(
+        ctx.vreg[insn.dst], result, insn.flags);
+    // x86 NOT does not affect the flags
+    RVM_HARDEN_SIDE_EFFECT(&ctx, result);
+}
+
+inline void rvm_h_inc(RvmContext& ctx, const RvmInstruction& insn) noexcept {
     const std::uint64_t a = ctx.vreg[insn.dst];
-    const std::uint64_t result = a >> shift;
+    const std::uint64_t result = a + 1;
     ctx.vreg[insn.dst] = rvm_apply_size_result(a, result, insn.flags);
-    set_shift_flags(&ctx, result, shift == 0 ? 0 : (a >> (shift - 1)));
+    set_inc_flags(&ctx, a, 1, result, insn.flags);
+    RVM_HARDEN_SIDE_EFFECT(&ctx, result);
+}
+
+inline void rvm_h_dec(RvmContext& ctx, const RvmInstruction& insn) noexcept {
+    const std::uint64_t a = ctx.vreg[insn.dst];
+    const std::uint64_t result = a - 1;
+    ctx.vreg[insn.dst] = rvm_apply_size_result(a, result, insn.flags);
+    set_dec_flags(&ctx, a, 1, result, insn.flags);
     RVM_HARDEN_SIDE_EFFECT(&ctx, result);
 }
 
 inline void rvm_h_cmp(RvmContext& ctx, const RvmInstruction& insn) noexcept {
     const std::uint64_t a = ctx.vreg[insn.dst];
     const std::uint64_t b = ctx.vreg[insn.src];
-    set_sub_flags(&ctx, a, b, a - b);
+    set_sub_flags(&ctx, a, b, a - b, insn.flags);
     RVM_HARDEN_SIDE_EFFECT(&ctx, a - b);
 }
 
 inline void rvm_h_test(RvmContext& ctx, const RvmInstruction& insn) noexcept {
     const std::uint64_t result = ctx.vreg[insn.dst] & ctx.vreg[insn.src];
-    set_logical_flags(&ctx, result);
+    set_logical_flags(&ctx, result, insn.flags);
     RVM_HARDEN_SIDE_EFFECT(&ctx, result);
 }
 
 // The handlers the table covers, in the order the dense index below uses.
 // Rotating this list per region is the intended work, which is why the loop sees an index.
 inline constexpr RvmHandler kRvmHandlers[] = {
-    &rvm_h_nop,  &rvm_h_mov_rr, &rvm_h_mov_ri, &rvm_h_add,
-    &rvm_h_sub,  &rvm_h_and,    &rvm_h_or,     &rvm_h_xor,
-    &rvm_h_shl,  &rvm_h_shr,    &rvm_h_cmp,    &rvm_h_test,
+    &rvm_h_nop,    &rvm_h_mov_rr, &rvm_h_mov_ri, &rvm_h_mov_rm,
+    &rvm_h_mov_mr, &rvm_h_mov_rf, &rvm_h_mov_fr, &rvm_h_add,
+    &rvm_h_sub,    &rvm_h_mul,    &rvm_h_div,    &rvm_h_mod,
+    &rvm_h_and,    &rvm_h_or,     &rvm_h_xor,    &rvm_h_shl,
+    &rvm_h_shr,    &rvm_h_sar,    &rvm_h_rol,    &rvm_h_ror,
+    &rvm_h_neg,    &rvm_h_not,    &rvm_h_inc,    &rvm_h_dec,
+    &rvm_h_cmp,    &rvm_h_test,
 };
 inline constexpr std::size_t kRvmHandlerCount =
     sizeof(kRvmHandlers) / sizeof(kRvmHandlers[0]);
 
-static_assert(kRvmHandlerCount == 12, "the table covers twelve opcodes today");
+static_assert(kRvmHandlerCount == 26, "the table covers twenty-six opcodes today");
 
 // TODO: key this off a per-region seed once the rewriter publishes one, so the order differs per binary instead of being the same list everywhere
 inline bool rvm_handler_index(std::uint8_t opcode, std::size_t& index) noexcept {
@@ -276,15 +504,29 @@ inline bool rvm_handler_index(std::uint8_t opcode, std::size_t& index) noexcept 
     case RVM_NOP:    index = 0;  return true;
     case RVM_MOV_RR: index = 1;  return true;
     case RVM_MOV_RI: index = 2;  return true;
-    case RVM_ADD:    index = 3;  return true;
-    case RVM_SUB:    index = 4;  return true;
-    case RVM_AND:    index = 5;  return true;
-    case RVM_OR:     index = 6;  return true;
-    case RVM_XOR:    index = 7;  return true;
-    case RVM_SHL:    index = 8;  return true;
-    case RVM_SHR:    index = 9;  return true;
-    case RVM_CMP:    index = 10; return true;
-    case RVM_TEST:   index = 11; return true;
+    case RVM_MOV_RM: index = 3;  return true;
+    case RVM_MOV_MR: index = 4;  return true;
+    case RVM_MOV_RF: index = 5;  return true;
+    case RVM_MOV_FR: index = 6;  return true;
+    case RVM_ADD:    index = 7;  return true;
+    case RVM_SUB:    index = 8;  return true;
+    case RVM_MUL:    index = 9;  return true;
+    case RVM_DIV:    index = 10; return true;
+    case RVM_MOD:    index = 11; return true;
+    case RVM_AND:    index = 12; return true;
+    case RVM_OR:     index = 13; return true;
+    case RVM_XOR:    index = 14; return true;
+    case RVM_SHL:    index = 15; return true;
+    case RVM_SHR:    index = 16; return true;
+    case RVM_SAR:    index = 17; return true;
+    case RVM_ROL:    index = 18; return true;
+    case RVM_ROR:    index = 19; return true;
+    case RVM_NEG:    index = 20; return true;
+    case RVM_NOT:    index = 21; return true;
+    case RVM_INC:    index = 22; return true;
+    case RVM_DEC:    index = 23; return true;
+    case RVM_CMP:    index = 24; return true;
+    case RVM_TEST:   index = 25; return true;
     default:         break;
     }
     return false;  // branches, push/pop, ret and halt stay in the loop: they move vip
@@ -302,17 +544,8 @@ inline bool rvm_fetch_instruction(RvmContext* ctx, RvmInstruction& insn) noexcep
 
 // Branch handling stays inline so the table can hold only pure register opcodes
 inline bool rvm_harden_branch(RvmContext* ctx, const RvmInstruction& insn) noexcept {
-    if (!ctx) return false;
-    const bool zero = (ctx->vflags & RVM_VF_ZF) != 0;
-    bool take = true;
-    switch (insn.opcode) {
-    case RVM_JMP:  take = true; break;
-    case RVM_JZ:   take = zero; break;
-    case RVM_JNZ:  take = !zero; break;
-    case RVM_CALL: take = true; break;
-    default: return false;
-    }
-    if (!take) return true;
+    if (!ctx || !rvm_is_branch(insn.opcode)) return false;
+    if (!rvm_branch_taken(ctx->vflags, insn.opcode)) return true;
     const std::int64_t target = static_cast<std::int64_t>(ctx->vip) + insn.imm32;
     const std::size_t size = sizeof(RvmInstruction);
     if (target < 0 || static_cast<std::uint64_t>(target) >= ctx->bc_size ||
@@ -354,8 +587,7 @@ inline std::uint64_t rvm_harden_execute(RvmContext* ctx) {
             rvm_dead_slot_dispatch(ctx, insn.opcode);
         }
         if (insn.opcode == RVM_HALT) return rvm_finish(ctx);
-        if (insn.opcode == RVM_JMP || insn.opcode == RVM_JZ ||
-            insn.opcode == RVM_JNZ || insn.opcode == RVM_CALL) {
+        if (rvm_is_branch(insn.opcode)) {
             if (!rvm_harden_branch(ctx, insn)) return rvm_finish(ctx);
             continue;
         }
@@ -385,6 +617,7 @@ inline std::uint64_t rvm_harden_execute(RvmContext* ctx) {
         }
         RVM_TRACE_INSN(ctx, insn, insn.opcode);
         kRvmHandlers[index](*ctx, insn);
+        if (ctx->fault_code != RvmFaultCode::None) return rvm_finish(ctx);
         fuzz = rvm_harden_mix(fuzz ^ insn.imm32);
         if (rvm_opaque_branch(fuzz)) ctx->side_channel ^= fuzz;
     }
