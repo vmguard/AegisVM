@@ -7,6 +7,7 @@
 #include <limits>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #pragma pack(push, 1)
@@ -521,6 +522,8 @@ struct Options {
     const char* watermark = nullptr;
     int pack_sections = 0;
     std::vector<std::string> pack_exclude;
+    // {rva,size} ranges to leave alone (--pack-exclude-rva) for loader-read data outside any directory.
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> pack_exclude_ranges;
     bool integrity = true;
     bool key_binding = true;
     bool force = false;
@@ -547,6 +550,8 @@ static void print_usage() {
         "  --watermark=NAME   Write a build id into a decoy section\n"
         "  --pack-sections=text|all\n"
         "  --pack-exclude=NAME[,NAME...]\n"
+        "  --pack-exclude-rva=RVA:SIZE\n"
+        "                     Leave this byte range unabsorbed even under `all`\n"
         "  --key=HEX          Additional test entropy\n"
         "  --force            Allow replacement of an existing output file\n"
         "  --force-insecure   Acknowledge disabling encryption or anti-debugging\n"
@@ -620,12 +625,29 @@ static Options parse_args(int argc, char** argv) {
             }
             if (opts.pack_exclude.empty() && opts.unknown_flag == nullptr)
                 opts.unknown_flag = arg;
+        } else if (std::strncmp(arg, "--pack-exclude-rva=", 19) == 0) {
+            const char* text = arg + 19;
+            char* end = nullptr;
+            const unsigned long long rva = std::strtoull(text, &end, 0);
+            unsigned long long size = 0;
+            bool ok = end != nullptr && end != text && *end == ':';
+            if (ok) {
+                const char* size_text = end + 1;
+                size = std::strtoull(size_text, &end, 0);
+                ok = end != nullptr && end != size_text && *end == '\0';
+            }
+            if (!ok || rva == 0 || size == 0 || rva > UINT32_MAX || size > UINT32_MAX) {
+                if (opts.unknown_flag == nullptr) opts.unknown_flag = arg;
+            } else {
+                opts.pack_exclude_ranges.emplace_back(static_cast<std::uint32_t>(rva),
+                                                     static_cast<std::uint32_t>(size));
+            }
         } else if (std::strncmp(arg, "--key=", 6) == 0) {
             opts.key_seed = static_cast<std::uint32_t>(std::strtoul(arg + 6, nullptr, 16));
         } else if (arg[0] != '-') {
             opts.input_path = arg;
         } else if (opts.unknown_flag == nullptr) {
-            // TODO: --pack-exclude-rva, --tail-jump, --print-restore-key and the rest
+            // TODO: --tail-jump, --print-restore-key and the rest
             opts.unknown_flag = arg;
         }
     }
