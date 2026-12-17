@@ -19,7 +19,6 @@ enum : std::uint8_t {
 };
 
 // Logical opcodes; values kept from the full set so records stay interchangeable.
-// Slots 42..61 are not defined in this stand-in.
 enum RvmOpcode : std::uint8_t {
     RVM_NOP    = 0,
 
@@ -70,8 +69,78 @@ enum RvmOpcode : std::uint8_t {
     RVM_RET    = 40,  // vip = pop()
     RVM_HALT   = 41,
 
-    RVM_MAX    = 62,  // decoy handler slots start here
+    RVM_LEA    = 42,  // vreg[dst] = base + imm32, src none means image base
+    RVM_TRAP   = 43,  // distinctive trap return
+    RVM_NATIVE_CALL = 44,  // request: native call descriptor
+
+    RVM_MOVSXD = 45,  // vreg[dst] = sext32(vreg[src]), no flags
+    RVM_CWDE   = 46,  // vreg[0] sign-extended per size: cbw, cwde, cdqe
+    RVM_CQO    = 47,  // vreg[2] = sign of vreg[0] per size: cwd, cdq, cqo
+
+    RVM_ADD_MR  = 48,  // mem[dst + imm] += vreg[src]
+    RVM_SUB_MR  = 49,  // mem[dst + imm] -= vreg[src]
+    RVM_AND_MR  = 50,  // mem[dst + imm] &= vreg[src]
+    RVM_OR_MR   = 51,  // mem[dst + imm] |= vreg[src]
+    RVM_XOR_MR  = 52,  // mem[dst + imm] ^= vreg[src]
+    RVM_INC_MR  = 53,  // mem[dst + imm] += 1
+    RVM_DEC_MR  = 54,  // mem[dst + imm] -= 1
+    RVM_CMP_MR  = 55,  // flags = mem[dst + imm] - vreg[src], no writeback
+    RVM_TEST_MR = 56,  // flags = mem[dst + imm] & vreg[src], no writeback
+
+    RVM_ESCAPE = 57,  // request: escape span
+    RVM_AES_GCM_DECRYPT = 58,  // request: AesGcmDecryptRequest
+    RVM_HMAC_SHA256 = 59,  // request: HmacSha256Request
+    RVM_CHECK  = 60,  // request: in-stream check command
+    RVM_SIMD   = 61,  // request: ordered sse form, imm32 selects it
+
+    RVM_MAX    = 62,  // first unassigned slot; the decoy handler slots start here
 };
+
+// Ordered sse sub forms, selected by the imm32 field of RVM_SIMD
+enum RvmSimdOp : std::uint8_t {
+    RVM_SIMD_MOVD_XR = 0,
+    RVM_SIMD_MOVD_RX = 1,
+    RVM_SIMD_MOV_XR = 2,
+    RVM_SIMD_LOAD = 3,
+    RVM_SIMD_STORE = 4,
+    RVM_SIMD_PXOR = 5,
+    RVM_SIMD_PADDD = 6,
+    RVM_SIMD_PSUBD = 7,
+    RVM_SIMD_PSRLD = 8,
+    RVM_SIMD_PSHUFD = 9,
+    RVM_SIMD_CVTSI2SD = 10,
+    RVM_SIMD_CVTTSD2SI = 11,
+    RVM_SIMD_MULSD = 12,
+    RVM_SIMD_COMISD = 13,
+    RVM_SIMD_PSRLD_MM = 14,
+    RVM_SIMD_PSRLD_MEM = 15,
+    RVM_SIMD_MOVD_LOAD = 16,
+    RVM_SIMD_MOVD_STORE = 17,
+    RVM_SIMD_MOVQ_LOAD = 18,
+    RVM_SIMD_MOVQ_STORE = 19,
+    RVM_SIMD_VPSRLD = 20,
+    RVM_SIMD_VPSRLQ = 21,
+    RVM_SIMD_LAST = RVM_SIMD_VPSRLQ,
+};
+
+// memory width of a simd sub form, zero for register-only forms
+inline constexpr unsigned rvm_simd_memory_width(std::uint8_t sub) noexcept {
+    switch (sub) {
+    case RVM_SIMD_LOAD:
+    case RVM_SIMD_STORE:
+    case RVM_SIMD_PSRLD_MEM:
+    case RVM_SIMD_MOV_XR:
+        return 16;
+    case RVM_SIMD_MOVQ_LOAD:
+    case RVM_SIMD_MOVQ_STORE:
+        return 8;
+    case RVM_SIMD_MOVD_LOAD:
+    case RVM_SIMD_MOVD_STORE:
+        return 4;
+    default:
+        return 0;
+    }
+}
 
 // Register names
 enum RvmRegister : std::uint8_t {
@@ -87,10 +156,10 @@ inline constexpr unsigned RVM_VSTACK_SLOTS = 256;
 
 // Virtual flag bits, placed where eflags puts them
 enum : std::uint64_t {
-    RVM_VF_ZF = 1ULL << 0,
-    RVM_VF_SF = 1ULL << 1, // sign
-    RVM_VF_CF = 1ULL << 7, // carry
-    RVM_VF_OF = 1ULL << 11, // overflow
+    RVM_VF_ZF = 1ULL << 0,   // zero
+    RVM_VF_SF = 1ULL << 1,   // sign
+    RVM_VF_CF = 1ULL << 7,   // carry
+    RVM_VF_OF = 1ULL << 11,  // overflow
 };
 
 inline std::uint64_t rvm_eflags_from_vflags(std::uint64_t vflags) noexcept {
@@ -745,7 +814,7 @@ inline bool rvm_shadow_resume_lookup(const std::uint8_t* map, std::size_t size,
     return false;
 }
 
-// the body holds the stub's jump, so an address inside it has no native instruction
+// the body holds the stubs jump, so an address inside it has no native instruction
 inline bool rvm_shadow_resume_inside_body(const RvmContext* ctx,
                                           std::uint32_t guest_rva) noexcept {
     if (!ctx || ctx->native_coverage == nullptr || ctx->native_coverage_size == 0)
@@ -809,7 +878,7 @@ inline bool rvm_shadow_resume_requested(RvmContext* ctx,
 
 // TODO: build the CONTEXT, call the handler through RtlVirtualUnwind and
 // RtlRestoreContext, then adopt the registers it leaves; needs windows.h, so this
-// stand-in only reports that delivery is unavailable
+// stand in only reports
 inline bool rvm_shadow_deliver_fault(RvmContext* ctx, std::uint32_t exception_code) noexcept {
     (void)exception_code;
     if (!ctx || ctx->shadow_table == nullptr || ctx->shadow_table_records == 0)
@@ -855,6 +924,40 @@ inline bool vm_write_mem(RvmContext* ctx, const RvmInstruction& insn,
         return false;
     }
     std::memcpy(reinterpret_cast<void*>(addr), &value, static_cast<std::size_t>(width));
+    return true;
+}
+
+// Memory access at an explicit base register, for the read-modify-write ops
+inline bool vm_read_mem_at(RvmContext* ctx, std::uint8_t base_reg,
+                           std::int32_t disp, std::uint8_t size_flag,
+                           std::uint64_t& value) noexcept {
+    if (!ctx || base_reg >= RVM_REG_COUNT) return false;
+    const std::uint64_t addr = rvm_effective_address(ctx, base_reg, disp);
+    const std::uint64_t width = static_cast<std::uint64_t>(
+        rvm_operand_width(size_flag) / 8);
+    if (!rvm_memory_access_allowed(ctx, addr, width, false)) {
+        rvm_shadow_refused_access(ctx);
+        return false;
+    }
+    value = 0;
+    std::memcpy(&value, reinterpret_cast<const void*>(addr),
+                static_cast<std::size_t>(width));
+    return true;
+}
+
+inline bool vm_write_mem_at(RvmContext* ctx, std::uint8_t base_reg,
+                            std::int32_t disp, std::uint8_t size_flag,
+                            std::uint64_t value) noexcept {
+    if (!ctx || base_reg >= RVM_REG_COUNT) return false;
+    const std::uint64_t addr = rvm_effective_address(ctx, base_reg, disp);
+    const std::uint64_t width = static_cast<std::uint64_t>(
+        rvm_operand_width(size_flag) / 8);
+    if (!rvm_memory_access_allowed(ctx, addr, width, true)) {
+        rvm_shadow_refused_access(ctx);
+        return false;
+    }
+    std::memcpy(reinterpret_cast<void*>(addr), &value,
+                static_cast<std::size_t>(width));
     return true;
 }
 
@@ -906,7 +1009,10 @@ inline std::uint64_t rvm_execute_body(RvmContext* ctx) {
         RvmInstruction insn{};
         std::memcpy(&insn, ctx->bytecode + ctx->vip, kInsn);
         ctx->vip += kInsn;
-        if (insn.dst >= RVM_REG_COUNT || insn.src >= RVM_REG_COUNT) {
+        const bool lea_base_none = insn.opcode == RVM_LEA &&
+                                   insn.src == RVM_REG_NONE;
+        if (insn.dst >= RVM_REG_COUNT ||
+            (insn.src >= RVM_REG_COUNT && !lea_base_none)) {
             rvm_set_fault(ctx, RvmFaultCode::InvalidBytecode);
             return rvm_finish(ctx);
         }
@@ -1222,10 +1328,142 @@ inline std::uint64_t rvm_execute_body(RvmContext* ctx) {
             ctx->vip = static_cast<std::size_t>(target);
             break;
         }
+        case RVM_LEA: {
+            const std::uint64_t base = lea_base_none
+                ? ctx->image_base : ctx->vreg[insn.src];
+            const std::uint64_t disp = lea_base_none
+                ? static_cast<std::uint64_t>(static_cast<std::uint32_t>(insn.imm32))
+                : static_cast<std::uint64_t>(static_cast<std::int64_t>(insn.imm32));
+            ctx->vreg[insn.dst] = base + disp;
+            break;
+        }
+        case RVM_TRAP:
+            ctx->result = 0xDEAD0000DEAD0000ULL;
+            return ctx->result;
+        case RVM_NATIVE_CALL:
+            rvm_set_fault(ctx, RvmFaultCode::NativeCallDenied);
+            return rvm_finish(ctx);
+        case RVM_MOVSXD: {
+            const std::int32_t value = static_cast<std::int32_t>(
+                static_cast<std::uint32_t>(ctx->vreg[insn.src]));
+            ctx->vreg[insn.dst] = static_cast<std::uint64_t>(
+                static_cast<std::int64_t>(value));
+            break;
+        }
+        case RVM_CWDE: {
+            const std::uint64_t acc = ctx->vreg[RVM_R0];
+            switch (insn.flags & RVM_F_SIZEMSK) {
+            case RVM_F_SIZE1: {
+                const std::int16_t value = static_cast<std::int16_t>(
+                    static_cast<std::int8_t>(acc & 0xFFu));
+                ctx->vreg[RVM_R0] = (acc & ~0xFFFFULL) |
+                    (static_cast<std::uint64_t>(value) & 0xFFFFu);
+                break;
+            }
+            case RVM_F_SIZE2: {
+                const std::int32_t value = static_cast<std::int32_t>(
+                    static_cast<std::int16_t>(acc & 0xFFFFu));
+                ctx->vreg[RVM_R0] = static_cast<std::uint64_t>(value) &
+                    0xFFFFFFFFULL;
+                break;
+            }
+            default: {
+                const std::int64_t value = static_cast<std::int64_t>(
+                    static_cast<std::int32_t>(acc & 0xFFFFFFFFu));
+                ctx->vreg[RVM_R0] = static_cast<std::uint64_t>(value);
+                break;
+            }
+            }
+            break;
+        }
+        case RVM_CQO: {
+            const std::uint64_t acc = ctx->vreg[RVM_R0];
+            switch (insn.flags & RVM_F_SIZEMSK) {
+            case RVM_F_SIZE1:
+                ctx->vreg[RVM_R2] = (ctx->vreg[RVM_R2] & ~0xFFFFULL) |
+                    ((acc & 0x8000u) != 0 ? 0xFFFFu : 0u);
+                break;
+            case RVM_F_SIZE2:
+                ctx->vreg[RVM_R2] = (acc & 0x80000000u) != 0
+                    ? 0xFFFFFFFFULL : 0u;
+                break;
+            default:
+                ctx->vreg[RVM_R2] = static_cast<std::int64_t>(acc) < 0
+                    ? ~0ULL : 0u;
+                break;
+            }
+            break;
+        }
+        case RVM_ADD_MR:
+        case RVM_SUB_MR:
+        case RVM_AND_MR:
+        case RVM_OR_MR:
+        case RVM_XOR_MR:
+        case RVM_INC_MR:
+        case RVM_DEC_MR:
+        case RVM_CMP_MR:
+        case RVM_TEST_MR: {
+            std::uint64_t mem_value = 0;
+            if (!vm_read_mem_at(ctx, insn.dst, insn.imm32, insn.flags,
+                                mem_value))
+                return rvm_finish(ctx);
+            const std::uint64_t src = ctx->vreg[insn.src];
+            std::uint64_t result = mem_value;
+            switch (insn.opcode) {
+            case RVM_ADD_MR: result = mem_value + src; break;
+            case RVM_SUB_MR: result = mem_value - src; break;
+            case RVM_AND_MR: result = mem_value & src; break;
+            case RVM_OR_MR: result = mem_value | src; break;
+            case RVM_XOR_MR: result = mem_value ^ src; break;
+            case RVM_INC_MR: result = mem_value + 1; break;
+            case RVM_DEC_MR: result = mem_value - 1; break;
+            case RVM_CMP_MR: result = mem_value - src; break;
+            case RVM_TEST_MR: result = mem_value & src; break;
+            default: break;
+            }
+            switch (insn.opcode) {
+            case RVM_ADD_MR:
+                set_add_flags(ctx, mem_value, src, result, insn.flags);
+                break;
+            case RVM_SUB_MR:
+            case RVM_CMP_MR:
+                set_sub_flags(ctx, mem_value, src, result, insn.flags);
+                break;
+            case RVM_AND_MR:
+            case RVM_OR_MR:
+            case RVM_XOR_MR:
+            case RVM_TEST_MR:
+                set_logical_flags(ctx, result, insn.flags);
+                break;
+            case RVM_INC_MR:
+                set_inc_flags(ctx, mem_value, 1, result, insn.flags);
+                break;
+            case RVM_DEC_MR:
+                set_dec_flags(ctx, mem_value, 1, result, insn.flags);
+                break;
+            default:
+                break;
+            }
+            if (insn.opcode != RVM_CMP_MR && insn.opcode != RVM_TEST_MR) {
+                if (!vm_write_mem_at(ctx, insn.dst, insn.imm32, insn.flags,
+                                     result))
+                    return rvm_finish(ctx);
+            }
+            break;
+        }
+        case RVM_ESCAPE:
+            rvm_set_fault(ctx, RvmFaultCode::EscapeDenied);
+            return rvm_finish(ctx);
+        case RVM_AES_GCM_DECRYPT:
+        case RVM_HMAC_SHA256:
+        case RVM_CHECK:
+        case RVM_SIMD:
+            // TODO: crypto requests, in stream checks, simd handlers
+            rvm_set_fault(ctx, RvmFaultCode::InvalidBytecode);
+            return rvm_finish(ctx);
         case RVM_HALT:
             return rvm_finish(ctx);
         default:
-            // TODO: the remaining extended opcodes fall here today
             rvm_set_fault(ctx, RvmFaultCode::InvalidBytecode);
             return rvm_finish(ctx);
         }
