@@ -482,6 +482,152 @@ inline void rvm_h_test(RvmContext& ctx, const RvmInstruction& insn) noexcept {
     RVM_HARDEN_SIDE_EFFECT(&ctx, result);
 }
 
+inline void rvm_h_lea(RvmContext& ctx, const RvmInstruction& insn) noexcept {
+    const bool base_none = insn.src == RVM_REG_NONE;
+    const std::uint64_t base = base_none ? ctx.image_base : ctx.vreg[insn.src];
+    const std::uint64_t disp = base_none
+        ? static_cast<std::uint64_t>(static_cast<std::uint32_t>(insn.imm32))
+        : static_cast<std::uint64_t>(static_cast<std::int64_t>(insn.imm32));
+    const std::uint64_t value = base + disp;
+    ctx.vreg[insn.dst] = value;
+    RVM_HARDEN_SIDE_EFFECT(&ctx, value);
+}
+
+inline void rvm_h_native_call(RvmContext& ctx, const RvmInstruction&) noexcept {
+    rvm_set_fault(&ctx, RvmFaultCode::NativeCallDenied);
+}
+
+inline void rvm_h_movsxd(RvmContext& ctx, const RvmInstruction& insn) noexcept {
+    const std::int32_t low = static_cast<std::int32_t>(
+        static_cast<std::uint32_t>(ctx.vreg[insn.src]));
+    const std::uint64_t value = static_cast<std::uint64_t>(
+        static_cast<std::int64_t>(low));
+    ctx.vreg[insn.dst] = value;
+    RVM_HARDEN_SIDE_EFFECT(&ctx, value);
+}
+
+inline void rvm_h_cwde(RvmContext& ctx, const RvmInstruction& insn) noexcept {
+    const std::uint64_t acc = ctx.vreg[RVM_R0];
+    std::uint64_t value = acc;
+    switch (insn.flags & RVM_F_SIZEMSK) {
+    case RVM_F_SIZE1: {
+        const std::int16_t sign = static_cast<std::int16_t>(
+            static_cast<std::int8_t>(acc & 0xFFu));
+        value = (acc & ~0xFFFFULL) |
+                (static_cast<std::uint64_t>(sign) & 0xFFFFu);
+        break;
+    }
+    case RVM_F_SIZE2: {
+        const std::int32_t sign = static_cast<std::int32_t>(
+            static_cast<std::int16_t>(acc & 0xFFFFu));
+        value = static_cast<std::uint64_t>(sign) & 0xFFFFFFFFULL;
+        break;
+    }
+    default:
+        value = static_cast<std::uint64_t>(static_cast<std::int64_t>(
+            static_cast<std::int32_t>(acc & 0xFFFFFFFFu)));
+        break;
+    }
+    ctx.vreg[RVM_R0] = value;
+    RVM_HARDEN_SIDE_EFFECT(&ctx, value);
+}
+
+inline void rvm_h_cqo(RvmContext& ctx, const RvmInstruction& insn) noexcept {
+    const std::uint64_t acc = ctx.vreg[RVM_R0];
+    std::uint64_t value = 0;
+    switch (insn.flags & RVM_F_SIZEMSK) {
+    case RVM_F_SIZE1:
+        value = (ctx.vreg[RVM_R2] & ~0xFFFFULL) |
+                ((acc & 0x8000u) != 0 ? 0xFFFFu : 0u);
+        break;
+    case RVM_F_SIZE2:
+        value = (acc & 0x80000000u) != 0 ? 0xFFFFFFFFULL : 0u;
+        break;
+    default:
+        value = static_cast<std::int64_t>(acc) < 0 ? ~0ULL : 0u;
+        break;
+    }
+    ctx.vreg[RVM_R2] = value;
+    RVM_HARDEN_SIDE_EFFECT(&ctx, value);
+}
+
+// Shared body for the memory read-modify-write handlers
+inline void rvm_h_mem_rmw(RvmContext& ctx, const RvmInstruction& insn) noexcept {
+    std::uint64_t mem_value = 0;
+    if (!vm_read_mem_at(&ctx, insn.dst, insn.imm32, insn.flags, mem_value))
+        return;
+    const std::uint64_t src = ctx.vreg[insn.src];
+    std::uint64_t result = mem_value;
+    switch (insn.opcode) {
+    case RVM_ADD_MR: result = mem_value + src; break;
+    case RVM_SUB_MR: result = mem_value - src; break;
+    case RVM_AND_MR: result = mem_value & src; break;
+    case RVM_OR_MR:  result = mem_value | src; break;
+    case RVM_XOR_MR: result = mem_value ^ src; break;
+    case RVM_INC_MR: result = mem_value + 1; break;
+    case RVM_DEC_MR: result = mem_value - 1; break;
+    case RVM_CMP_MR: result = mem_value - src; break;
+    case RVM_TEST_MR: result = mem_value & src; break;
+    default: break;
+    }
+    switch (insn.opcode) {
+    case RVM_ADD_MR:
+        set_add_flags(&ctx, mem_value, src, result, insn.flags);
+        break;
+    case RVM_SUB_MR:
+    case RVM_CMP_MR:
+        set_sub_flags(&ctx, mem_value, src, result, insn.flags);
+        break;
+    case RVM_AND_MR:
+    case RVM_OR_MR:
+    case RVM_XOR_MR:
+    case RVM_TEST_MR:
+        set_logical_flags(&ctx, result, insn.flags);
+        break;
+    case RVM_INC_MR:
+        set_inc_flags(&ctx, mem_value, 1, result, insn.flags);
+        break;
+    case RVM_DEC_MR:
+        set_dec_flags(&ctx, mem_value, 1, result, insn.flags);
+        break;
+    default:
+        break;
+    }
+    if (insn.opcode != RVM_CMP_MR && insn.opcode != RVM_TEST_MR) {
+        if (!vm_write_mem_at(&ctx, insn.dst, insn.imm32, insn.flags, result))
+            return;
+    }
+    RVM_HARDEN_SIDE_EFFECT(&ctx, result);
+}
+
+inline void rvm_h_add_mr(RvmContext& ctx, const RvmInstruction& insn) noexcept {
+    rvm_h_mem_rmw(ctx, insn);
+}
+inline void rvm_h_sub_mr(RvmContext& ctx, const RvmInstruction& insn) noexcept {
+    rvm_h_mem_rmw(ctx, insn);
+}
+inline void rvm_h_and_mr(RvmContext& ctx, const RvmInstruction& insn) noexcept {
+    rvm_h_mem_rmw(ctx, insn);
+}
+inline void rvm_h_or_mr(RvmContext& ctx, const RvmInstruction& insn) noexcept {
+    rvm_h_mem_rmw(ctx, insn);
+}
+inline void rvm_h_xor_mr(RvmContext& ctx, const RvmInstruction& insn) noexcept {
+    rvm_h_mem_rmw(ctx, insn);
+}
+inline void rvm_h_inc_mr(RvmContext& ctx, const RvmInstruction& insn) noexcept {
+    rvm_h_mem_rmw(ctx, insn);
+}
+inline void rvm_h_dec_mr(RvmContext& ctx, const RvmInstruction& insn) noexcept {
+    rvm_h_mem_rmw(ctx, insn);
+}
+inline void rvm_h_cmp_mr(RvmContext& ctx, const RvmInstruction& insn) noexcept {
+    rvm_h_mem_rmw(ctx, insn);
+}
+inline void rvm_h_test_mr(RvmContext& ctx, const RvmInstruction& insn) noexcept {
+    rvm_h_mem_rmw(ctx, insn);
+}
+
 // The handlers the table covers, in the order the dense index below uses.
 // Rotating this list per region is the intended work, which is why the loop sees an index.
 inline constexpr RvmHandler kRvmHandlers[] = {
@@ -492,44 +638,62 @@ inline constexpr RvmHandler kRvmHandlers[] = {
     &rvm_h_shr,    &rvm_h_sar,    &rvm_h_rol,    &rvm_h_ror,
     &rvm_h_neg,    &rvm_h_not,    &rvm_h_inc,    &rvm_h_dec,
     &rvm_h_cmp,    &rvm_h_test,
+    &rvm_h_lea,    &rvm_h_native_call, &rvm_h_movsxd, &rvm_h_cwde,
+    &rvm_h_cqo,    &rvm_h_add_mr, &rvm_h_sub_mr, &rvm_h_and_mr,
+    &rvm_h_or_mr,  &rvm_h_xor_mr, &rvm_h_inc_mr, &rvm_h_dec_mr,
+    &rvm_h_cmp_mr, &rvm_h_test_mr,
 };
 inline constexpr std::size_t kRvmHandlerCount =
     sizeof(kRvmHandlers) / sizeof(kRvmHandlers[0]);
 
-static_assert(kRvmHandlerCount == 26, "the table covers twenty-six opcodes today");
+static_assert(kRvmHandlerCount == 40, "the table covers forty opcodes today");
 
 // TODO: key this off a per-region seed once the rewriter publishes one, so the order differs per binary instead of being the same list everywhere
 inline bool rvm_handler_index(std::uint8_t opcode, std::size_t& index) noexcept {
     switch (opcode) {
-    case RVM_NOP:    index = 0;  return true;
-    case RVM_MOV_RR: index = 1;  return true;
-    case RVM_MOV_RI: index = 2;  return true;
-    case RVM_MOV_RM: index = 3;  return true;
-    case RVM_MOV_MR: index = 4;  return true;
-    case RVM_MOV_RF: index = 5;  return true;
-    case RVM_MOV_FR: index = 6;  return true;
-    case RVM_ADD:    index = 7;  return true;
-    case RVM_SUB:    index = 8;  return true;
-    case RVM_MUL:    index = 9;  return true;
-    case RVM_DIV:    index = 10; return true;
-    case RVM_MOD:    index = 11; return true;
-    case RVM_AND:    index = 12; return true;
-    case RVM_OR:     index = 13; return true;
-    case RVM_XOR:    index = 14; return true;
-    case RVM_SHL:    index = 15; return true;
-    case RVM_SHR:    index = 16; return true;
-    case RVM_SAR:    index = 17; return true;
-    case RVM_ROL:    index = 18; return true;
-    case RVM_ROR:    index = 19; return true;
-    case RVM_NEG:    index = 20; return true;
-    case RVM_NOT:    index = 21; return true;
-    case RVM_INC:    index = 22; return true;
-    case RVM_DEC:    index = 23; return true;
-    case RVM_CMP:    index = 24; return true;
-    case RVM_TEST:   index = 25; return true;
+    case RVM_NOP:    index = 0; return true;
+    case RVM_MOV_RR: index = 1; return true;
+    case RVM_MOV_RI: index = 2; return true;
+    case RVM_MOV_RM: index = 3; return true;
+    case RVM_MOV_MR: index = 4; return true;
+    case RVM_MOV_RF: index = 5; return true;
+    case RVM_MOV_FR: index = 6; return true;
+    case RVM_ADD: index = 7; return true;
+    case RVM_SUB: index = 8; return true;
+    case RVM_MUL: index = 9; return true;
+    case RVM_DIV: index = 10; return true;
+    case RVM_MOD: index = 11; return true;
+    case RVM_AND: index = 12; return true;
+    case RVM_OR: index = 13; return true;
+    case RVM_XOR: index = 14; return true;
+    case RVM_SHL: index = 15; return true;
+    case RVM_SHR: index = 16; return true;
+    case RVM_SAR: index = 17; return true;
+    case RVM_ROL: index = 18; return true;
+    case RVM_ROR: index = 19; return true;
+    case RVM_NEG: index = 20; return true;
+    case RVM_NOT: index = 21; return true;
+    case RVM_INC: index = 22; return true;
+    case RVM_DEC: index = 23; return true;
+    case RVM_CMP: index = 24; return true;
+    case RVM_TEST: index = 25; return true;
+    case RVM_LEA: index = 26; return true;
+    case RVM_NATIVE_CALL: index = 27; return true;
+    case RVM_MOVSXD: index = 28; return true;
+    case RVM_CWDE: index = 29; return true;
+    case RVM_CQO: index = 30; return true;
+    case RVM_ADD_MR: index = 31; return true;
+    case RVM_SUB_MR: index = 32; return true;
+    case RVM_AND_MR: index = 33; return true;
+    case RVM_OR_MR: index = 34; return true;
+    case RVM_XOR_MR: index = 35; return true;
+    case RVM_INC_MR: index = 36; return true;
+    case RVM_DEC_MR: index = 37; return true;
+    case RVM_CMP_MR: index = 38; return true;
+    case RVM_TEST_MR: index = 39; return true;
     default:         break;
     }
-    return false;  // branches, push/pop, ret and halt stay in the loop: they move vip
+    return false;  // branches, trap, push/pop, ret and halt stay in the loop: they move vip(like me)
 }
 
 // One record, decoded once per step. Returns false on a short read.
@@ -578,13 +742,20 @@ inline std::uint64_t rvm_harden_execute(RvmContext* ctx) {
             rvm_set_fault(ctx, RvmFaultCode::InvalidBytecode);
             return rvm_finish(ctx);
         }
-        if (insn.dst >= RVM_REG_COUNT || insn.src >= RVM_REG_COUNT) {
+        const bool lea_base_none = insn.opcode == RVM_LEA &&
+                                   insn.src == RVM_REG_NONE;
+        if (insn.dst >= RVM_REG_COUNT ||
+            (insn.src >= RVM_REG_COUNT && !lea_base_none)) {
             rvm_set_fault(ctx, RvmFaultCode::InvalidBytecode);
             return rvm_finish(ctx);
         }
         if (rvm_dead_slot_guarded(insn.opcode) ||
             rvm_dead_slot_guard(fuzz ^ ctx->vip, insn.opcode)) {
             rvm_dead_slot_dispatch(ctx, insn.opcode);
+        }
+        if (insn.opcode == RVM_TRAP) {
+            ctx->result = 0xDEAD0000DEAD0000ULL;
+            return ctx->result;
         }
         if (insn.opcode == RVM_HALT) return rvm_finish(ctx);
         if (rvm_is_branch(insn.opcode)) {
