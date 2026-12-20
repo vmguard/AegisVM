@@ -509,8 +509,7 @@ uint64_t rvm_execute_protected(RvmContext* ctx, bool hardened) {
         throw;
     }
 
-    execution->side_channel = result ^ key ^ checksum ^
-                              0xA3C59AC3D1E7B5F9ULL;
+    execution->side_channel = result ^ key ^ checksum ^ 0xA3C59AC3D1E7B5F9ULL;
     *ctx = *execution;
     ctx->bytecode = encrypted;
     ctx->bc_size = encrypted_size;
@@ -605,6 +604,55 @@ uint64_t RvmExecutePtr(rvm::RvmContext* ctx) {
         *static_cast<volatile int*>(nullptr) = 0x3;
 #endif
     return rvm::rvm_execute_protected(ctx, false);
+}
+
+namespace {
+
+constexpr unsigned long long kDebugSignalCycleBar = 4000000ULL;
+
+unsigned long long debug_signal_tsc() noexcept {
+#if defined(_MSC_VER) || defined(__clang__)
+    return __rdtsc();
+#else
+    return 0;
+#endif
+}
+
+bool debug_signal_peb() noexcept {
+#if (defined(_MSC_VER) || defined(__clang__)) && \
+    (defined(_M_X64) || defined(__x86_64__))
+    const auto* peb = reinterpret_cast<const std::uint8_t*>(
+        static_cast<std::uintptr_t>(__readgsqword(0x60)));
+    if (peb == nullptr) return false;
+    return *reinterpret_cast<volatile const std::uint8_t*>(peb + 2) != 0;
+#else
+    return false;
+#endif
+}
+
+bool debug_signal_rdtsc() noexcept {
+    unsigned long long previous = debug_signal_tsc();
+    if (previous == 0) return false;
+    unsigned hits = 0;
+    for (unsigned sample = 0; sample < 4; ++sample) {
+        volatile std::uint64_t work = 0x2545F4914F6CDD1DULL;
+        for (unsigned i = 0; i < 64; ++i)
+            work = work * 3u + 7u;
+        const unsigned long long now = debug_signal_tsc();
+        if (now >= previous && now - previous > kDebugSignalCycleBar)
+            ++hits;
+        previous = now;
+    }
+    return hits >= 2;
+}
+
+} // namespace
+
+bool rvm_debug_signal_present() noexcept {
+    if (debug_signal_peb()) return true;
+    static thread_local unsigned timing_polls = 0;
+    if ((timing_polls++ & 7u) != 0) return false;
+    return debug_signal_rdtsc();
 }
 
 RVM_NOINLINE
