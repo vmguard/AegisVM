@@ -32,7 +32,7 @@ static int mp_refresh_header_slice(mp_u8* block, mp_u64 block_size, const mp_u8*
 static int mp_refresh_file_table(mp_u8* block, mp_u64 block_size, const mp_u8* file, mp_u64 file_size, const mp_u8 salt[16]) {
     const mp_state* st;
     mp_u64 expected;
-    (void)salt;  // same silent salt, same silent todo
+    (void)salt; 
 
     if (block == 0 || file == 0 || file_size < 0x200u) return 0;
     if (block_size < (mp_u64)sizeof(mp_state)) return 0;
