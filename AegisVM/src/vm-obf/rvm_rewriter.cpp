@@ -1,9 +1,12 @@
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
+
+#include "rvm_crypto.hpp"
 
 namespace {
 
@@ -210,11 +213,16 @@ struct StubReferenceLayout {
     std::uint32_t coverage_lea_off;  // 48 8D 05, 0 when the body is not covered
     std::uint32_t allowlist_lea_off; // 48 8D 05, 0 when there are no descriptors
     std::uint32_t shadow_lea_off;    // 48 8D 05, 0 when no shadow table is published
+    std::uint32_t resume_lea_off;    // 48 8D 05, 0 when no resume map is published
+    std::uint32_t escape_lea_off;    // 48 8D 05, 0 when no escape table is published
+    std::uint32_t handler_lea_off;   // 48 8D 05, per-region handler descriptor table
 };
-static_assert(sizeof(StubReferenceLayout) == 24,
+static_assert(sizeof(StubReferenceLayout) == 36,
               "the stub reference record is a fixed-size plaintext blob");
-static constexpr std::uint32_t kStubReferenceMagic = 0x324C5253u;  // SRL2
+static constexpr std::uint32_t kStubReferenceMagic = 0x354C5253u;  // SRL5
 static constexpr std::size_t kStubReferenceRecordOffset = 9;
+static constexpr std::uint8_t kStubReferenceSkipBytes =
+    static_cast<std::uint8_t>(sizeof(StubReferenceLayout));
 
 enum class RuntimeMode {
     Standard,
@@ -246,6 +254,51 @@ static bool parse_runtime_option(const char* arg, RuntimeMode& mode) {
     return false;
 }
 
+enum class EntryProfile : std::uint32_t {
+    Off = 0,    // skip the probe entirely
+    Report = 1, // run it, never refuse (telemetry only)
+    Refuse = 2, // fail closed on strong VM evidence or an integrity read
+};
+
+static bool parse_entry_profile_option(const char* arg, EntryProfile& profile) {
+    if (!arg) return false;
+    if (std::strcmp(arg, "--entry-profile=off") == 0) {
+        profile = EntryProfile::Off;
+        return true;
+    }
+    if (std::strcmp(arg, "--entry-profile=report") == 0) {
+        profile = EntryProfile::Report;
+        return true;
+    }
+    if (std::strcmp(arg, "--entry-profile=refuse") == 0) {
+        profile = EntryProfile::Refuse;
+        return true;
+    }
+    return false;
+}
+
+static const char* entry_profile_name(EntryProfile profile) noexcept {
+    switch (profile) {
+        case EntryProfile::Off: return "off";
+        case EntryProfile::Report: return "report";
+        case EntryProfile::Refuse: return "refuse";
+    }
+    return "refuse";
+}
+
+static bool validate_aslr_support(const PeNtHeaders64* nt) {
+    constexpr std::uint16_t kDynamicBase = 0x0040;
+    const auto& reloc = nt->OptionalHeader.DataDirectory[5];
+    if ((nt->OptionalHeader.DllCharacteristics & kDynamicBase) != 0 &&
+        (reloc.VirtualAddress == 0 || reloc.Size == 0)) {
+        std::fprintf(stderr,
+                     "FATAL: input enables ASLR but has no relocation directory; "
+                     "rewritten image cannot be validated for rebasing.\n");
+        return false;
+    }
+    return true;
+}
+
 // NOP fill for a body the rewriter takes over, patterned so a second run can spot it
 static constexpr std::uint8_t kVirtualizedNoopPattern[] = {
     0x90, // nop
@@ -271,6 +324,90 @@ static bool is_virtualized_body(const std::uint8_t* src, std::size_t size) {
     for (; offset < size; ++offset)
         if (src[offset] != 0x90) return false;
     return true;
+}
+
+// seeded rewrite stream, same seed gives the same mutations
+namespace {
+struct RewriteSeedStream {
+    bool active = false;
+    std::array<std::uint8_t, 16> master{};
+    std::uint64_t block_index = 0;
+    std::array<std::uint8_t, 32> block{};
+    std::size_t block_offset = sizeof(block);
+};
+RewriteSeedStream g_rewrite_seed;
+constexpr std::uint8_t kRewriteSeedDomain[16] = {
+    'A','e','g','i','s','V','M','.','3','2','.','1','1','D','R','B'
+};
+
+bool refill_rewrite_seed_block() {
+    std::array<std::uint8_t, 16 + sizeof(kRewriteSeedDomain) + 8> material{};
+    std::memcpy(material.data(), g_rewrite_seed.master.data(), 16);
+    std::memcpy(material.data() + 16, kRewriteSeedDomain,
+                sizeof(kRewriteSeedDomain));
+    const std::uint64_t index = g_rewrite_seed.block_index++;
+    std::memcpy(material.data() + 16 + sizeof(kRewriteSeedDomain), &index,
+                sizeof(index));
+    const bool ok = rvm::crypto::sha256(material.data(), material.size(),
+                                        g_rewrite_seed.block);
+    rvm::crypto::secure_wipe(material);
+    g_rewrite_seed.block_offset = ok ? 0 : g_rewrite_seed.block.size();
+    return ok;
+}
+
+bool rewrite_random(std::uint8_t* output, std::size_t size) {
+    if (!g_rewrite_seed.active) return rvm::crypto::random_bytes(output, size);
+    while (size != 0) {
+        const std::size_t room =
+            g_rewrite_seed.block.size() - g_rewrite_seed.block_offset;
+        if (room == 0 && !refill_rewrite_seed_block()) return false;
+        const std::size_t avail =
+            g_rewrite_seed.block.size() - g_rewrite_seed.block_offset;
+        const std::size_t take = size < avail ? size : avail;
+        std::memcpy(output, g_rewrite_seed.block.data() +
+                               g_rewrite_seed.block_offset, take);
+        g_rewrite_seed.block_offset += take;
+        output += take;
+        size -= take;
+    }
+    return true;
+}
+
+template <std::size_t N>
+bool rewrite_random(std::array<std::uint8_t, N>& output) {
+    return rewrite_random(output.data(), output.size());
+}
+}  // namespace
+
+static double percent_of(std::size_t part, std::size_t whole) {
+    return whole == 0 ? 0.0
+                      : 100.0 * static_cast<double>(part) /
+                            static_cast<double>(whole);
+}
+
+static std::string manifest_escape(const char* text) {
+    std::string out;
+    if (!text) return out;
+    for (const char* p = text; *p; ++p) {
+        const unsigned char c = static_cast<unsigned char>(*p);
+        switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (c < 0x20u) {
+                char buffer[8];
+                std::snprintf(buffer, sizeof(buffer), "\\u%04x", c);
+                out += buffer;
+            } else {
+                out += static_cast<char>(c);
+            }
+            break;
+        }
+    }
+    return out;
 }
 
 // pe helpers
