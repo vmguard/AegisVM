@@ -1,9 +1,12 @@
 #pragma once
 #include "rvm_runtime.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <new>
 
 #if defined(RVM_TRACE)
 #include <cstdio>
@@ -17,6 +20,38 @@
 namespace rvm {
 
 using RvmHandler = void (*)(RvmContext&, const RvmInstruction&);
+
+#ifdef _WIN32
+// Heap backed context allocation / deallocation
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+inline RvmContext* rvm_harden_alloc() noexcept {
+    void* mem = VirtualAlloc(nullptr, sizeof(RvmContext),
+                              MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!mem) return nullptr;
+    RvmContext* ctx = new (mem) RvmContext{};
+    std::array<std::uint8_t, 16> seed_bytes{};
+    if (rvm::crypto::random_bytes(seed_bytes)) {
+        std::memcpy(&ctx->entropy_seed, seed_bytes.data(),
+                    sizeof(ctx->entropy_seed));
+        rvm::crypto::secure_wipe(seed_bytes);
+    } else {
+        ctx->entropy_seed = static_cast<std::uint64_t>(__rdtsc())
+                          ^ reinterpret_cast<std::uint64_t>(ctx)
+                          ^ 0x9E3779B97F4A7C15ULL;
+    }
+    return ctx;
+}
+
+inline void rvm_harden_free(RvmContext* ctx) noexcept {
+    if (!ctx) return;
+    rvm::crypto::secure_wipe(ctx, sizeof(RvmContext));
+    VirtualFree(ctx, 0, MEM_RELEASE);
+}
+#endif
 
 // Splitmix style mix used by the guards. keyed soon?
 inline std::uint64_t rvm_harden_mix(std::uint64_t value) noexcept {
@@ -34,6 +69,47 @@ inline bool rvm_opaque_branch(std::uint64_t seed) noexcept {
     x ^= x >> 7;
     x ^= x << 17;
     return (x & 1ULL) != 0ULL;
+}
+
+// each region picks one of three personalities for opaque predicates and step noise
+template <unsigned Personality>
+inline bool rvm_personality_opaque(std::uint64_t seed) noexcept {
+    if constexpr (Personality == 0) {
+        return rvm_opaque_branch(seed);
+    } else if constexpr (Personality == 1) {
+        return rvm_opaque_branch(seed ^ (seed >> 29) ^ 0xA5A5A5A5A5A5A5A5ULL);
+    } else {
+        return !rvm_opaque_branch(seed + 0x5DEECE66DULL);
+    }
+}
+
+template <unsigned Personality>
+inline void rvm_personality_step_noise(RvmContext* ctx) noexcept {
+    if (!ctx) return;
+    if constexpr (Personality == 1) {
+        ctx->side_channel ^= rvm_prng_next(&ctx->entropy_seed);
+    } else if constexpr (Personality == 2) {
+        const std::uint64_t first = rvm_prng_next(&ctx->entropy_seed);
+        ctx->side_channel ^= first + (first >> 17);
+    }
+}
+
+inline bool rvm_personality_opaque_runtime(unsigned personality,
+                                             std::uint64_t seed) noexcept {
+    switch (personality) {
+    case 1: return rvm_personality_opaque<1>(seed);
+    case 2: return rvm_personality_opaque<2>(seed);
+    default: return rvm_personality_opaque<0>(seed);
+    }
+}
+
+inline void rvm_personality_step_noise_runtime(unsigned personality,
+                                               RvmContext* ctx) noexcept {
+    switch (personality) {
+    case 1: rvm_personality_step_noise<1>(ctx); break;
+    case 2: rvm_personality_step_noise<2>(ctx); break;
+    default: rvm_personality_step_noise<0>(ctx); break;
+    }
 }
 
 #if defined(_MSC_VER)
@@ -124,19 +200,19 @@ inline std::uint64_t rvm_dead_slot_decoy(RvmContext* ctx) noexcept {
 
 inline void rvm_dead_slot_dispatch(RvmContext* ctx, unsigned opcode) noexcept {
     switch (opcode % RVM_GUARDED_DEAD_SLOTS) {
-    case 0:  (void)rvm_dead_slot_decoy<RVM_DEAD_SLOT_FIRST + 0>(ctx);   break;
-    case 1:  (void)rvm_dead_slot_decoy<RVM_DEAD_SLOT_FIRST + 8>(ctx);   break;
-    case 2:  (void)rvm_dead_slot_decoy<RVM_DEAD_SLOT_FIRST + 16>(ctx);  break;
-    case 3:  (void)rvm_dead_slot_decoy<RVM_DEAD_SLOT_FIRST + 24>(ctx);  break;
-    case 4:  (void)rvm_dead_slot_decoy<RVM_DEAD_SLOT_FIRST + 32>(ctx);  break;
-    case 5:  (void)rvm_dead_slot_decoy<RVM_DEAD_SLOT_FIRST + 40>(ctx);  break;
-    case 6:  (void)rvm_dead_slot_decoy<RVM_DEAD_SLOT_FIRST + 48>(ctx);  break;
-    case 7:  (void)rvm_dead_slot_decoy<RVM_DEAD_SLOT_FIRST + 56>(ctx);  break;
-    case 8:  (void)rvm_dead_slot_decoy<RVM_DEAD_SLOT_FIRST + 64>(ctx);  break;
-    case 9:  (void)rvm_dead_slot_decoy<RVM_DEAD_SLOT_FIRST + 72>(ctx);  break;
-    case 10: (void)rvm_dead_slot_decoy<RVM_DEAD_SLOT_FIRST + 80>(ctx);  break;
-    case 11: (void)rvm_dead_slot_decoy<RVM_DEAD_SLOT_FIRST + 88>(ctx);  break;
-    case 12: (void)rvm_dead_slot_decoy<RVM_DEAD_SLOT_FIRST + 96>(ctx);  break;
+    case 0: (void)rvm_dead_slot_decoy<RVM_DEAD_SLOT_FIRST + 0>(ctx); break;
+    case 1: (void)rvm_dead_slot_decoy<RVM_DEAD_SLOT_FIRST + 8>(ctx); break;
+    case 2: (void)rvm_dead_slot_decoy<RVM_DEAD_SLOT_FIRST + 16>(ctx); break;
+    case 3: (void)rvm_dead_slot_decoy<RVM_DEAD_SLOT_FIRST + 24>(ctx); break;
+    case 4: (void)rvm_dead_slot_decoy<RVM_DEAD_SLOT_FIRST + 32>(ctx); break;
+    case 5: (void)rvm_dead_slot_decoy<RVM_DEAD_SLOT_FIRST + 40>(ctx); break;
+    case 6: (void)rvm_dead_slot_decoy<RVM_DEAD_SLOT_FIRST + 48>(ctx); break;
+    case 7: (void)rvm_dead_slot_decoy<RVM_DEAD_SLOT_FIRST + 56>(ctx); break;
+    case 8: (void)rvm_dead_slot_decoy<RVM_DEAD_SLOT_FIRST + 64>(ctx); break;
+    case 9: (void)rvm_dead_slot_decoy<RVM_DEAD_SLOT_FIRST + 72>(ctx); break;
+    case 10: (void)rvm_dead_slot_decoy<RVM_DEAD_SLOT_FIRST + 80>(ctx); break;
+    case 11: (void)rvm_dead_slot_decoy<RVM_DEAD_SLOT_FIRST + 88>(ctx); break;
+    case 12: (void)rvm_dead_slot_decoy<RVM_DEAD_SLOT_FIRST + 96>(ctx); break;
     case 13: (void)rvm_dead_slot_decoy<RVM_DEAD_SLOT_FIRST + 104>(ctx); break;
     case 14: (void)rvm_dead_slot_decoy<RVM_DEAD_SLOT_FIRST + 112>(ctx); break;
     case 15: (void)rvm_dead_slot_decoy<RVM_DEAD_SLOT_FIRST + 120>(ctx); break;
@@ -551,7 +627,7 @@ inline void rvm_h_cqo(RvmContext& ctx, const RvmInstruction& insn) noexcept {
     RVM_HARDEN_SIDE_EFFECT(&ctx, value);
 }
 
-// Shared body for the memory read-modify-write handlers
+// Shared body for the memory read modify write handlers
 inline void rvm_h_mem_rmw(RvmContext& ctx, const RvmInstruction& insn) noexcept {
     std::uint64_t mem_value = 0;
     if (!vm_read_mem_at(&ctx, insn.dst, insn.imm32, insn.flags, mem_value))
@@ -629,7 +705,7 @@ inline void rvm_h_test_mr(RvmContext& ctx, const RvmInstruction& insn) noexcept 
 }
 
 // The handlers the table covers, in the order the dense index below uses.
-// Rotating this list per region is the intended work, which is why the loop sees an index.
+// Rotating this list per region is the intended work, which is why the loop sees an index
 inline constexpr RvmHandler kRvmHandlers[] = {
     &rvm_h_nop,    &rvm_h_mov_rr, &rvm_h_mov_ri, &rvm_h_mov_rm,
     &rvm_h_mov_mr, &rvm_h_mov_rf, &rvm_h_mov_fr, &rvm_h_add,
@@ -648,10 +724,10 @@ inline constexpr std::size_t kRvmHandlerCount =
 
 static_assert(kRvmHandlerCount == 40, "the table covers forty opcodes today");
 
-// TODO: key this off a per-region seed once the rewriter publishes one, so the order differs per binary instead of being the same list everywhere
+// TODO: key this off a per region seed once the rewriter publishes one, so the order differs per binary instead of being the same list everywhere
 inline bool rvm_handler_index(std::uint8_t opcode, std::size_t& index) noexcept {
     switch (opcode) {
-    case RVM_NOP:    index = 0; return true;
+    case RVM_NOP: index = 0; return true;
     case RVM_MOV_RR: index = 1; return true;
     case RVM_MOV_RI: index = 2; return true;
     case RVM_MOV_RM: index = 3; return true;
@@ -685,7 +761,7 @@ inline bool rvm_handler_index(std::uint8_t opcode, std::size_t& index) noexcept 
     case RVM_ADD_MR: index = 31; return true;
     case RVM_SUB_MR: index = 32; return true;
     case RVM_AND_MR: index = 33; return true;
-    case RVM_OR_MR: index = 34; return true;
+    case RVM_OR_MR:  index = 34; return true;
     case RVM_XOR_MR: index = 35; return true;
     case RVM_INC_MR: index = 36; return true;
     case RVM_DEC_MR: index = 37; return true;
@@ -693,7 +769,7 @@ inline bool rvm_handler_index(std::uint8_t opcode, std::size_t& index) noexcept 
     case RVM_TEST_MR: index = 39; return true;
     default:         break;
     }
-    return false;  // branches, trap, push/pop, ret and halt stay in the loop: they move vip(like me)
+    return false;  // branches, trap, push/pop, ret and halt stay in the loop: they move vip
 }
 
 // One record, decoded once per step. Returns false on a short read.
