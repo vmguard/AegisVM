@@ -458,9 +458,9 @@ static bool paths_alias(const char* input_path, const char* output_path) {
     }
 }
 
-// Anti-static analysis helpers
+// Anti static analysis helpers
 
-// Random printable 8-byte section name
+// Random printable 8 byte section name
 static void make_section_name(std::uint8_t name[8], std::uint32_t seed) {
     static constexpr char alphabet[] =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_";
@@ -509,23 +509,48 @@ static bool fill_build_random(std::uint8_t* out, std::size_t len, std::uint32_t 
     return true;
 }
 
+static void fill_decode_filler(std::uint8_t* dst, std::uint32_t size) {
+    static const std::uint8_t block[12] = {
+        0x48, 0x89, 0xC0,              // mov rax, rax
+        0x90,                          // nop
+        0xEB, 0x00,                    // jmp short +0
+        0x66, 0x90,                    // xchg ax, ax
+        0x48, 0x8D, 0x40, 0x00         // lea rax, [rax+0]
+    };
+    const std::uint32_t whole = size / sizeof(block);
+    for (std::uint32_t b = 0; b < whole; ++b) {
+        std::memcpy(dst + static_cast<std::size_t>(b) * sizeof(block),
+                    block, sizeof(block));
+    }
+    std::memset(dst + static_cast<std::size_t>(whole) * sizeof(block), 0x90,
+                size - static_cast<std::size_t>(whole) * sizeof(block));
+}
+
 struct Options {
     const char* input_path = nullptr;
     const char* output_path = nullptr;
     bool encrypt = true;
     bool anti_debug = true;
     bool obfuscate_jump = true;
+    bool stub_diversity = true;
     bool size_class = true;
     std::uint64_t pad_plaintext = 0;
     int decoy_sections = -1;
+    std::uint32_t decode_decoy_bytes = 0;
+    std::uint32_t decode_decoy_switches = 0;
+    std::uint32_t exception_inflation = 0;
     // per build identity written into the first decoy section
     const char* watermark = nullptr;
+    int tail_jump_index = -1;
     int pack_sections = 0;
     std::vector<std::string> pack_exclude;
     // {rva,size} ranges to leave alone (--pack-exclude-rva) for loader-read data outside any directory.
     std::vector<std::pair<std::uint32_t, std::uint32_t>> pack_exclude_ranges;
     bool integrity = true;
     bool key_binding = true;
+    // bound restored native-code plaintext to N image pages (0 = off)
+    std::uint32_t paged_restore = 0;
+    bool print_restore_key = false;
     bool force = false;
     bool force_insecure = false;
     bool verbose = false;
@@ -601,7 +626,7 @@ static Options parse_args(int argc, char** argv) {
         } else if (std::strncmp(arg, "--watermark=", 12) == 0) {
             const char* name = arg + 12;
             const std::size_t len = std::strlen(name);
-            // 16-byte id with a terminating zero: 15 printable bytes is the whole budget.
+            // 16 byte id with a terminating zero: 15 printable bytes is the whole budget.
             bool ok = len > 0 && len <= 15;
             for (std::size_t c = 0; ok && c < len; ++c)
                 ok = name[c] >= 0x20 && name[c] < 0x7F;
