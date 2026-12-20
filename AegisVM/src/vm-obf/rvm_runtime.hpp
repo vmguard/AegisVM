@@ -1,8 +1,17 @@
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <type_traits>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace rvm {
 
@@ -211,6 +220,37 @@ inline std::uint64_t rvm_apply_size_result(std::uint64_t old_dst,
     return (old_dst & ~mask) | (result & mask);
 }
 
+template <unsigned SizeFlag>
+constexpr std::uint64_t rvm_size_mask_c() noexcept {
+    static_assert((SizeFlag & ~static_cast<unsigned>(RVM_F_SIZEMSK)) == 0,
+                  "size class must be RVM_F_SIZE1, SIZE2, SIZE4 or SIZE8");
+    if constexpr (SizeFlag == static_cast<unsigned>(RVM_F_SIZE1)) return 0xFFULL;
+    else if constexpr (SizeFlag == static_cast<unsigned>(RVM_F_SIZE2)) return 0xFFFFULL;
+    else if constexpr (SizeFlag == static_cast<unsigned>(RVM_F_SIZE4))
+        return 0xFFFFFFFFULL;
+    else return 0xFFFFFFFFFFFFFFFFULL;
+}
+
+template <unsigned SizeFlag>
+constexpr std::uint64_t rvm_size_sign_mask_c() noexcept {
+    return (rvm_size_mask_c<SizeFlag>() >> 1) + 1;
+}
+
+template <unsigned SizeFlag>
+constexpr int rvm_operand_width_c() noexcept {
+    if constexpr (SizeFlag == static_cast<unsigned>(RVM_F_SIZE1)) return 8;
+    else if constexpr (SizeFlag == static_cast<unsigned>(RVM_F_SIZE2)) return 16;
+    else if constexpr (SizeFlag == static_cast<unsigned>(RVM_F_SIZE4)) return 32;
+    else return 64;
+}
+
+template <unsigned SizeFlag>
+constexpr std::uint64_t rvm_apply_size_result_c(std::uint64_t old_dst,
+                                                std::uint64_t result) noexcept {
+    constexpr std::uint64_t mask = rvm_size_mask_c<SizeFlag>();
+    return (old_dst & ~mask) | (result & mask);
+}
+
 // Packed instruction
 #pragma pack(push, 1)
 struct RvmInstruction {
@@ -249,14 +289,14 @@ enum class RvmFaultCode : std::uint8_t {
     ShadowResumed         = 21,  // the interpreter continues at a staged record
 };
 
-// published per-region shadow table, one guest function triple per record
+// published per region shadow table, one guest function triple per record
 inline constexpr std::uint32_t RVM_SHADOW_TABLE_MAGIC = 0x52465357u;
 inline constexpr std::uint32_t RVM_SHADOW_TABLE_VERSION = 1;
 inline constexpr std::uint32_t RVM_SHADOW_TABLE_MAX = 64;
 inline constexpr std::size_t RVM_SHADOW_TABLE_HEADER = 16;
 inline constexpr std::size_t RVM_SHADOW_TABLE_RECORD = 12;
 
-// published per-region map from a guest address to the record that translates it
+// published per region map from a guest address to the record that translates it
 inline constexpr std::uint32_t RVM_SHADOW_RESUME_MAGIC = 0x4D525357u;
 inline constexpr std::uint32_t RVM_SHADOW_RESUME_VERSION = 1;
 inline constexpr std::uint32_t RVM_SHADOW_RESUME_MAX = 4096;
@@ -274,8 +314,8 @@ inline constexpr std::size_t RVM_BYTECODE_HEADER_BYTES = 16;
 
 // VM execution context, the fields this extract needs
 struct RvmContext {
-    std::uint64_t vreg[RVM_REG_COUNT];  // general-purpose registers
-    std::uint64_t vflags;               // virtual flags
+    std::uint64_t vreg[RVM_REG_COUNT]; // general-purpose registers
+    std::uint64_t vflags; // virtual flags
 
     // hardening fields
     std::uint64_t side_channel;  // accumulator every handler XORs into
@@ -287,8 +327,8 @@ struct RvmContext {
 
     const std::uint8_t* bytecode;
     std::size_t bc_size;
-    std::size_t vip;       // virtual instruction pointer, byte offset
-    std::uint64_t result;  // return value, set by HALT
+    std::size_t vip; // virtual instruction pointer, byte offset
+    std::uint64_t result; // return value, set by HALT
 
     std::uint64_t image_base;
     std::uint64_t image_size;
@@ -1499,6 +1539,57 @@ inline std::uint64_t rvm_run(const std::uint8_t* bytecode, std::size_t bc_size,
     for (std::size_t i = 0; i < copy; ++i) ctx.vreg[i] = arguments[i];
     return rvm_execute(&ctx);
 }
+
+#if defined(_WIN32)
+namespace detail {
+
+// per tag tls slot, constant init so first use works in a mapped image
+template <unsigned Tag>
+inline DWORD rvm_tls_index() noexcept {
+    static std::atomic<DWORD> slot{TLS_OUT_OF_INDEXES};
+    DWORD current = slot.load(std::memory_order_acquire);
+    if (current != TLS_OUT_OF_INDEXES) return current;
+    const DWORD fresh = ::TlsAlloc();
+    if (fresh == TLS_OUT_OF_INDEXES) return TLS_OUT_OF_INDEXES;
+    if (slot.compare_exchange_strong(current, fresh, std::memory_order_acq_rel))
+        return fresh;
+    ::TlsFree(fresh);   // another thread installed its index first; use the winners
+    return current;
+}
+
+template <typename T>
+inline std::uintptr_t rvm_tls_bits(T value) noexcept {
+    if constexpr (std::is_pointer<T>::value)
+        return reinterpret_cast<std::uintptr_t>(value);
+    else
+        return static_cast<std::uintptr_t>(value);
+}
+
+template <typename T>
+inline T rvm_tls_value(std::uintptr_t bits) noexcept {
+    if constexpr (std::is_pointer<T>::value)
+        return reinterpret_cast<T>(bits);
+    else
+        return static_cast<T>(bits);
+}
+
+template <unsigned Tag, typename T>
+struct RvmThreadValue {
+    static T load() noexcept {
+        const DWORD slot = rvm_tls_index<Tag>();
+        if (slot == TLS_OUT_OF_INDEXES) return T{};
+        return rvm_tls_value<T>(
+            reinterpret_cast<std::uintptr_t>(::TlsGetValue(slot)));
+    }
+    static void store(T value) noexcept {
+        const DWORD slot = rvm_tls_index<Tag>();
+        if (slot != TLS_OUT_OF_INDEXES)
+            ::TlsSetValue(slot, reinterpret_cast<void*>(rvm_tls_bits(value)));
+    }
+};
+
+}  // namespace detail
+#endif
 
 // TODO: SIMD sub forms, AES-GCM and HMAC requests, escape spans
 // TODO: native call validation, allowlist checks, argument marshalling
