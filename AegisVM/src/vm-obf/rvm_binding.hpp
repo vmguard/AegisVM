@@ -11,7 +11,7 @@ inline constexpr std::uint64_t RVM_BIND_CONST = 0xA3C59AC3D1E7B5F9ULL;
 
 inline constexpr std::uint64_t RVM_BIND_MUL = 0xFF51AFD7ED558CCDULL;
 
-//  looks rnadom enough 
+//  looks random enough 
 inline std::uint64_t rvm_bind_mix(std::uint64_t value) noexcept {
     value ^= value >> 33;
     value *= RVM_BIND_MUL;
