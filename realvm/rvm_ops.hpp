@@ -49,9 +49,7 @@ inline void rvm_dead_slot_dispatch(RvmContext* ctx, unsigned slot) noexcept {
 }
 
 inline bool rvm_is_branch(std::uint8_t opcode) noexcept {
-    return opcode == RVM_JMP || opcode == RVM_CALL ||
-           (opcode >= RVM_JZ && opcode <= RVM_JLE);
+    return opcode == RVM_JMP || opcode == RVM_CALL || (opcode >= RVM_JZ && opcode <= RVM_JLE);
 }
-
 
 }  // namespace rvm

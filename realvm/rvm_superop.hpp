@@ -26,8 +26,7 @@ inline bool is_fused_kind(Kind kind) noexcept {
 }
 
 inline Kind kind_from_opcode(uint8_t logical) noexcept {
-    if (logical < RVM_SUPER_CMP_BRANCH || logical > RVM_SUPER_LEA_LOAD)
-        return Kind::None;
+    if (logical < RVM_SUPER_CMP_BRANCH || logical > RVM_SUPER_LEA_LOAD) return Kind::None;
     return static_cast<Kind>(logical - RVM_SUPER_CMP_BRANCH + 1u);
 }
 
@@ -51,8 +50,7 @@ inline uint8_t encode_id(std::uint32_t region_seed, Kind kind, unsigned ordinal 
 
 // brute force over 20 slots, "looks shit, but should be fine" - random computer science major
 inline Kind decode_id(std::uint32_t region_seed, std::uint8_t id, unsigned& ordinal) noexcept {
-    for (Kind kind = Kind::CmpBranch; kind <= Kind::LeaLoad;
-         kind = static_cast<Kind>(static_cast<unsigned>(kind) + 1u)) {
+    for (Kind kind = Kind::CmpBranch; kind <= Kind::LeaLoad; kind = static_cast<Kind>(static_cast<unsigned>(kind) + 1u)) {
         for (unsigned slot = 0; slot < RVM_SUPEROP_PER_KIND; ++slot) {
             if (encode_id(region_seed, kind, slot) == id) {
                 ordinal = slot;
@@ -62,7 +60,6 @@ inline Kind decode_id(std::uint32_t region_seed, std::uint8_t id, unsigned& ordi
     }
     return Kind::None;
 }
-
 
 }  // namespace superop
 }  // namespace rvm

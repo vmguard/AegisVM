@@ -89,15 +89,12 @@ inline constexpr unsigned rvm_region_clone_count(uint32_t seed) noexcept {
 }
 // im so sorry
 inline constexpr uint32_t rvm_region_clone_seed(uint32_t seed, unsigned count) noexcept {
-    const uint32_t clamped = count < 1u
-        ? 1u
-        : (count > RVM_HANDLER_CLONES_MAX ? RVM_HANDLER_CLONES_MAX : count);
+    const uint32_t clamped = count < 1u ? 1u : (count > RVM_HANDLER_CLONES_MAX ? RVM_HANDLER_CLONES_MAX : count);
     return (seed & ~RVM_BC_CLONE_MASK) | ((clamped - 1u) << RVM_BC_CLONE_SHIFT);
 }
 
 inline uint32_t rvm_header_opcode_seed(const RvmBytecodeHeader& header) noexcept {
-    return (header.data_size & RVM_BC_OPCODE_SEED_FLAG) == 0
-        ? 0u : (header.data_size & RVM_BC_OPCODE_SEED_MASK);
+    return (header.data_size & RVM_BC_OPCODE_SEED_FLAG) == 0 ? 0u : (header.data_size & RVM_BC_OPCODE_SEED_MASK);
 }
 
 inline bool rvm_header_in_stream_checks(const RvmBytecodeHeader& header) noexcept {
@@ -112,6 +109,5 @@ inline std::size_t rvm_opcode_index(std::size_t vip, std::size_t code_start) noe
     if (vip + sizeof(RvmInstruction) > code_start) return 0;
     return (vip - code_start) / sizeof(RvmInstruction);
 }
-
 
 }  // namespace rvm

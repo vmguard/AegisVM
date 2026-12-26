@@ -11,12 +11,12 @@ extern "C" {
 #define MP_STATE_VERSION 9u
 
 #define MP_FLAG_ENABLED 0x1u  // run the verifier at all
-#define MP_FLAG_GUARD   0x2u  // protection change guard armed
-#define MP_FLAG_CALLER  0x4u
-#define MP_FLAG_FILE    0x8u
+#define MP_FLAG_GUARD 0x2u  // protection change guard armed
+#define MP_FLAG_CALLER 0x4u
+#define MP_FLAG_FILE 0x8u
 #define MP_FLAG_DENY_READ 0x10u
 #define MP_FLAG_DENY_PROTECT 0x20u
-#define MP_FLAG_KNOWN   0x3Fu
+#define MP_FLAG_KNOWN 0x3Fu
 
 #define MP_MAX_PAGES 4096u
 #define MP_PAGE_FLAG_RESTORE 0x1u
@@ -87,20 +87,16 @@ typedef struct mp_state_runtime {
 #define MP_STATE_RUNTIME_BYTES 16u
 
 static uint32_t mp_caller_table_offset(uint32_t slice_count) {
-    return (uint32_t)sizeof(mp_state) +
-           slice_count * (uint32_t)sizeof(mp_slice);
+    return (uint32_t)sizeof(mp_state) + slice_count * (uint32_t)sizeof(mp_slice);
 }
 
 static uint32_t mp_file_table_offset(uint32_t slice_count, uint32_t caller_count) {
-    uint32_t offset = mp_caller_table_offset(slice_count) +
-                      caller_count * MP_CALLER_ENTRY_BYTES;
+    uint32_t offset = mp_caller_table_offset(slice_count) + caller_count * MP_CALLER_ENTRY_BYTES;
     return (offset + 7u) & ~7u;
 }
 
-static uint32_t mp_page_table_offset(uint32_t slice_count, uint32_t caller_count,
-                                     uint32_t file_count) {
-    uint32_t offset = mp_file_table_offset(slice_count, caller_count) +
-                      file_count * (uint32_t)sizeof(mp_file_slice);
+static uint32_t mp_page_table_offset(uint32_t slice_count, uint32_t caller_count, uint32_t file_count) {
+    uint32_t offset = mp_file_table_offset(slice_count, caller_count) + file_count * (uint32_t)sizeof(mp_file_slice);
     return (offset + 7u) & ~7u;
 }
 

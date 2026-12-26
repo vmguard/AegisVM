@@ -11,7 +11,7 @@ inline constexpr std::uint64_t RVM_BIND_CONST = 0xA3C59AC3D1E7B5F9ULL;
 
 inline constexpr std::uint64_t RVM_BIND_MUL = 0xFF51AFD7ED558CCDULL;
 
-//  looks random enough 
+//  looks rnadom enough 
 inline std::uint64_t rvm_bind_mix(std::uint64_t value) noexcept {
     value ^= value >> 33;
     value *= RVM_BIND_MUL;
@@ -58,8 +58,7 @@ inline void rvm_bind_publish(RvmContext* ctx, std::uint64_t result) noexcept {
 }
 
 // constant timeish compare, as they say: if it works it works
-inline bool rvm_bind_matches(const RvmContext& ctx,
-                             std::uint64_t result) noexcept {
+inline bool rvm_bind_matches(const RvmContext& ctx, std::uint64_t result) noexcept {
     std::uint64_t diff = rvm_bind_token(ctx, result) ^ ctx.bind_token;
     diff = (diff | (0u - diff)) >> 63;
     return diff == 0;

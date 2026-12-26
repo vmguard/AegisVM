@@ -44,9 +44,7 @@ std::atomic<unsigned> g_phase4_fault_mode{0};
 
 void update_max_active(unsigned long long value) noexcept {
     unsigned long long old = g_phase4_max_active.load(std::memory_order_relaxed);
-    while (old < value &&
-           !g_phase4_max_active.compare_exchange_weak(
-               old, value, std::memory_order_relaxed, std::memory_order_relaxed)) {
+    while (old < value && !g_phase4_max_active.compare_exchange_weak(old, value, std::memory_order_relaxed, std::memory_order_relaxed)) {
     }
 }
 #endif
@@ -57,14 +55,12 @@ static void secure_wipe(void* memory, std::size_t size) noexcept {
 
 static void* alloc_private(std::size_t size) noexcept {
 #ifdef RVM_PHASE4_TEST_HOOK
-    if ((g_phase4_fault_mode.load(std::memory_order_relaxed) & 1u) != 0)
-        return nullptr;
+    if ((g_phase4_fault_mode.load(std::memory_order_relaxed) & 1u) != 0) return nullptr;
 #endif
     return VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
 }
 
-static bool protect_private(void* memory, std::size_t size,
-                            DWORD protection, bool cleanup) noexcept {
+static bool protect_private(void* memory, std::size_t size, DWORD protection, bool cleanup) noexcept {
 #ifndef RVM_PHASE4_TEST_HOOK
     (void)cleanup;
 #endif
@@ -73,8 +69,7 @@ static bool protect_private(void* memory, std::size_t size,
     const unsigned fault_mode = g_phase4_fault_mode.load(std::memory_order_relaxed);
     if ((fault_mode & 2u) != 0 || (cleanup && (fault_mode & 4u) != 0)) {
         g_phase4_protect_failures.fetch_add(1, std::memory_order_relaxed);
-        if (cleanup)
-            g_phase4_cleanup_protect_failures.fetch_add(1, std::memory_order_relaxed);
+        if (cleanup) g_phase4_cleanup_protect_failures.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
 #endif
@@ -83,8 +78,7 @@ static bool protect_private(void* memory, std::size_t size,
     if (!ok) {
 #ifdef RVM_PHASE4_TEST_HOOK
         g_phase4_protect_failures.fetch_add(1, std::memory_order_relaxed);
-        if (cleanup)
-            g_phase4_cleanup_protect_failures.fetch_add(1, std::memory_order_relaxed);
+        if (cleanup) g_phase4_cleanup_protect_failures.fetch_add(1, std::memory_order_relaxed);
 #endif
     }
     return ok != FALSE;
@@ -93,15 +87,13 @@ static bool protect_private(void* memory, std::size_t size,
 #ifdef RVM_PHASE4_TEST_HOOK
 class ActiveExecution final {
 public:
-    ActiveExecution() noexcept
-        : active_(g_phase4_active.fetch_add(1, std::memory_order_relaxed) + 1) {
+    ActiveExecution() noexcept : active_(g_phase4_active.fetch_add(1, std::memory_order_relaxed) + 1) {
         update_max_active(active_);
     }
     ActiveExecution(const ActiveExecution&) = delete;
     ActiveExecution& operator=(const ActiveExecution&) = delete;
-    ~ActiveExecution() noexcept {
-        g_phase4_active.fetch_sub(1, std::memory_order_relaxed);
-    }
+    ~ActiveExecution() noexcept { g_phase4_active.fetch_sub(1, std::memory_order_relaxed); }
+
 private:
     unsigned long long active_;
 };
@@ -116,54 +108,34 @@ public:
 
     ~PrivateBytecode() noexcept { (void)release(); }
 
-    bool acquire(const uint8_t* encrypted, std::size_t size, uint64_t key_part,
-                 uint64_t checksum_part, const uint8_t* native_coverage,
-                 std::size_t native_coverage_size,
-                 const uint32_t* native_allowlist,
-                 std::size_t native_allowlist_count) {
-        if (!encrypted || size <= rvm::crypto::kProtectedOverheadBytes ||
-            size > ULONG_MAX) return false;
-        if ((native_coverage == nullptr) != (native_coverage_size == 0) ||
-            (native_allowlist == nullptr) != (native_allowlist_count == 0) ||
-            native_allowlist_count > (ULONG_MAX / sizeof(uint32_t)))
-            return false;
+    bool acquire(const uint8_t* encrypted, std::size_t size, uint64_t key_part, uint64_t checksum_part, const uint8_t* native_coverage, std::size_t native_coverage_size, const uint32_t* native_allowlist, std::size_t native_allowlist_count) {
+        if (!encrypted || size <= rvm::crypto::kProtectedOverheadBytes || size > ULONG_MAX) return false;
+        if ((native_coverage == nullptr) != (native_coverage_size == 0) || (native_allowlist == nullptr) != (native_allowlist_count == 0) || native_allowlist_count > (ULONG_MAX / sizeof(uint32_t))) return false;
 
         std::uint32_t paged_magic = 0;
-        if (size >= rvm::crypto::kPagedMagicBytes)
-            std::memcpy(&paged_magic, encrypted, sizeof(paged_magic));
+        if (size >= rvm::crypto::kPagedMagicBytes) std::memcpy(&paged_magic, encrypted, sizeof(paged_magic));
         if (paged_magic == rvm::crypto::kPagedMagic) {
             const std::size_t payload = size - rvm::crypto::kPagedMagicBytes;
-            if (payload < 2 * rvm::crypto::kPagedRecordBytes ||
-                payload % rvm::crypto::kPagedRecordBytes != 0)
-                return false;
+            if (payload < 2 * rvm::crypto::kPagedRecordBytes || payload % rvm::crypto::kPagedRecordBytes != 0) return false;
             std::array<std::uint8_t, rvm::crypto::kNativeDigestBytes> digest{};
             std::array<std::uint8_t, 8> allowlist_digest{};
-            if (native_coverage_size != 0 &&
-                !rvm::crypto::sha256(native_coverage, native_coverage_size, digest))
-                return false;
+            if (native_coverage_size != 0 && !rvm::crypto::sha256(native_coverage, native_coverage_size, digest)) return false;
             if (native_allowlist_count != 0) {
                 std::array<std::uint8_t, 32> allowlist_hash{};
-                if (!rvm::crypto::sha256(
-                        reinterpret_cast<const std::uint8_t*>(native_allowlist),
-                        native_allowlist_count * sizeof(uint32_t), allowlist_hash))
-                    return false;
-                std::memcpy(allowlist_digest.data(), allowlist_hash.data(),
-                            allowlist_digest.size());
+                if (!rvm::crypto::sha256(reinterpret_cast<const std::uint8_t*>(native_allowlist), native_allowlist_count * sizeof(uint32_t), allowlist_hash)) return false;
+                std::memcpy(allowlist_digest.data(), allowlist_hash.data(), allowlist_digest.size());
                 rvm::crypto::secure_wipe(allowlist_hash);
             }
             std::array<std::uint8_t, rvm::crypto::kAesKeySeedBytes> seed{};
             std::array<std::uint8_t, rvm::crypto::kAesKeyBytes> key{};
             std::memcpy(seed.data(), &key_part, sizeof(key_part));
-            std::memcpy(seed.data() + sizeof(key_part), &checksum_part,
-                        sizeof(checksum_part));
+            std::memcpy(seed.data() + sizeof(key_part), &checksum_part, sizeof(checksum_part));
             if (!rvm::crypto::expand_aes256_key(seed, key)) return false;
             paged_ = true;
-            paged_record_count_ = static_cast<std::uint32_t>(
-                payload / rvm::crypto::kPagedRecordBytes);
+            paged_record_count_ = static_cast<std::uint32_t>(payload / rvm::crypto::kPagedRecordBytes);
             std::memcpy(paged_key_, key.data(), key.size());
             std::memcpy(paged_native_digest_, digest.data(), digest.size());
-            std::memcpy(paged_allowlist_digest_, allowlist_digest.data(),
-                        allowlist_digest.size());
+            std::memcpy(paged_allowlist_digest_, allowlist_digest.data(), allowlist_digest.size());
             rvm::crypto::secure_wipe(seed);
             rvm::crypto::secure_wipe(key);
             rvm::crypto::secure_wipe(digest);
@@ -174,12 +146,8 @@ public:
         std::array<std::uint8_t, 8> allowlist_digest{};
         if (native_allowlist_count != 0) {
             std::array<std::uint8_t, 32> digest{};
-            if (!rvm::crypto::sha256(
-                    reinterpret_cast<const std::uint8_t*>(native_allowlist),
-                    native_allowlist_count * sizeof(uint32_t), digest))
-                return false;
-            std::memcpy(allowlist_digest.data(), digest.data(),
-                        allowlist_digest.size());
+            if (!rvm::crypto::sha256(reinterpret_cast<const std::uint8_t*>(native_allowlist), native_allowlist_count * sizeof(uint32_t), digest)) return false;
+            std::memcpy(allowlist_digest.data(), digest.data(), allowlist_digest.size());
             rvm::crypto::secure_wipe(digest);
         }
 
@@ -187,8 +155,7 @@ public:
         std::array<std::uint8_t, rvm::crypto::kAesKeySeedBytes> key_seed{};
         std::array<std::uint8_t, rvm::crypto::kAesKeyBytes> aes_key{};
         std::memcpy(key_seed.data(), &key_part, sizeof(key_part));
-        std::memcpy(key_seed.data() + sizeof(key_part), &checksum_part,
-                    sizeof(checksum_part));
+        std::memcpy(key_seed.data() + sizeof(key_part), &checksum_part, sizeof(checksum_part));
         if (!rvm::crypto::expand_aes256_key(key_seed, aes_key)) {
             rvm::crypto::secure_wipe(key_seed);
             return false;
@@ -200,18 +167,14 @@ public:
         const std::uint8_t* aad_data = nullptr;
         std::size_t aad_size = 0;
         if (native_coverage && native_coverage_size != 0) {
-            if (native_coverage_size > ULONG_MAX ||
-                !rvm::crypto::sha256(native_coverage, native_coverage_size,
-                                     native_digest)) {
+            if (native_coverage_size > ULONG_MAX || !rvm::crypto::sha256(native_coverage, native_coverage_size, native_digest)) {
                 rvm::crypto::secure_wipe(aes_key);
                 rvm::crypto::secure_wipe(key_seed);
                 return false;
             }
         }
-        if ((native_coverage && native_coverage_size != 0) ||
-            native_allowlist_count != 0) {
-            native_aad = rvm::crypto::make_native_aad(
-                plaintext_size, native_digest, allowlist_digest);
+        if ((native_coverage && native_coverage_size != 0) || native_allowlist_count != 0) {
+            native_aad = rvm::crypto::make_native_aad(plaintext_size, native_digest, allowlist_digest);
             aad_data = native_aad.data();
             aad_size = native_aad.size();
         } else {
@@ -223,19 +186,13 @@ public:
         }
         bool decrypted = false;
         try {
-            decrypted = rvm::crypto::aes_gcm_decrypt(
-            encrypted + rvm::crypto::kProtectedPrefixBytes,
-            plaintext_size, aes_key, encrypted,
-            rvm::crypto::kProtectedPrefixBytes,
-            encrypted + rvm::crypto::kProtectedPrefixBytes + plaintext_size,
-            rvm::crypto::kProtectedSuffixBytes, aad_data, aad_size, plaintext);
+            decrypted = rvm::crypto::aes_gcm_decrypt(encrypted + rvm::crypto::kProtectedPrefixBytes, plaintext_size, aes_key, encrypted, rvm::crypto::kProtectedPrefixBytes, encrypted + rvm::crypto::kProtectedPrefixBytes + plaintext_size, rvm::crypto::kProtectedSuffixBytes, aad_data, aad_size, plaintext);
         } catch (...) {
             rvm::crypto::secure_wipe(aes_key);
             rvm::crypto::secure_wipe(key_seed);
             return false;
         }
-        if (!decrypted || plaintext.size() != plaintext_size ||
-            plaintext.size() < sizeof(rvm::RvmBytecodeHeader)) {
+        if (!decrypted || plaintext.size() != plaintext_size || plaintext.size() < sizeof(rvm::RvmBytecodeHeader)) {
             rvm::crypto::secure_wipe(aes_key);
             rvm::crypto::secure_wipe(key_seed);
             return false;
@@ -274,10 +231,8 @@ public:
         ctx->paged_header_reader = &rvm::rvm_paged_read_header;
         ctx->paged_instruction_reader = &rvm::rvm_paged_read_instruction;
         std::memcpy(ctx->paged_key, paged_key_, sizeof(paged_key_));
-        std::memcpy(ctx->paged_native_digest, paged_native_digest_,
-                    sizeof(paged_native_digest_));
-        std::memcpy(ctx->paged_allowlist_digest, paged_allowlist_digest_,
-                    sizeof(paged_allowlist_digest_));
+        std::memcpy(ctx->paged_native_digest, paged_native_digest_, sizeof(paged_native_digest_));
+        std::memcpy(ctx->paged_allowlist_digest, paged_allowlist_digest_, sizeof(paged_allowlist_digest_));
     }
 
 public:
@@ -295,8 +250,7 @@ private:
         }
         if (!memory_) return true;
         const bool wiped = protect_private(memory_, size_, PAGE_READWRITE, true);
-        if (wiped)
-            secure_wipe(memory_, size_);
+        if (wiped) secure_wipe(memory_, size_);
         VirtualFree(memory_, 0, MEM_RELEASE);
 #ifdef RVM_PHASE4_TEST_HOOK
         g_phase4_private_frees.fetch_add(1, std::memory_order_relaxed);
@@ -315,82 +269,50 @@ private:
     std::uint8_t paged_allowlist_digest_[8] = {};
 };
 
-} 
+}  // namespace
 
 namespace rvm {
 
 namespace {
 
-bool decrypt_paged_record(RvmContext* ctx, std::size_t record_index,
-                          std::uint8_t output[16]) noexcept {
-    if (!ctx || !output || !ctx->paged_bytecode ||
-        ctx->paged_record_size != rvm::crypto::kPagedRecordBytes ||
-        record_index >= ctx->paged_record_count ||
-        !ctx->bytecode || ctx->bc_size < rvm::crypto::kPagedMagicBytes)
-        return false;
-    if (record_index >
-        (std::numeric_limits<std::size_t>::max() - rvm::crypto::kPagedMagicBytes) /
-            ctx->paged_record_size)
-        return false;
-    const std::size_t offset = rvm::crypto::kPagedMagicBytes +
-                               record_index * ctx->paged_record_size;
-    if (offset > ctx->bc_size ||
-        ctx->paged_record_size > ctx->bc_size - offset)
-        return false;
+bool decrypt_paged_record(RvmContext* ctx, std::size_t record_index, std::uint8_t output[16]) noexcept {
+    if (!ctx || !output || !ctx->paged_bytecode || ctx->paged_record_size != rvm::crypto::kPagedRecordBytes || record_index >= ctx->paged_record_count || !ctx->bytecode || ctx->bc_size < rvm::crypto::kPagedMagicBytes) return false;
+    if (record_index > (std::numeric_limits<std::size_t>::max() - rvm::crypto::kPagedMagicBytes) / ctx->paged_record_size) return false;
+    const std::size_t offset = rvm::crypto::kPagedMagicBytes + record_index * ctx->paged_record_size;
+    if (offset > ctx->bc_size || ctx->paged_record_size > ctx->bc_size - offset) return false;
 
     std::array<std::uint8_t, rvm::crypto::kAesKeyBytes> key{};
     std::array<std::uint8_t, rvm::crypto::kNativeDigestBytes> native_digest{};
     std::array<std::uint8_t, 8> allowlist_digest{};
     std::memcpy(key.data(), ctx->paged_key, key.size());
-    std::memcpy(native_digest.data(), ctx->paged_native_digest,
-                native_digest.size());
-    std::memcpy(allowlist_digest.data(), ctx->paged_allowlist_digest,
-                allowlist_digest.size());
-    const auto aad = rvm::crypto::make_paged_aad(
-        native_digest, allowlist_digest, record_index);
+    std::memcpy(native_digest.data(), ctx->paged_native_digest, native_digest.size());
+    std::memcpy(allowlist_digest.data(), ctx->paged_allowlist_digest, allowlist_digest.size());
+    const auto aad = rvm::crypto::make_paged_aad(native_digest, allowlist_digest, record_index);
     std::vector<std::uint8_t> plaintext;
     bool ok = false;
     try {
-        ok = rvm::crypto::aes_gcm_decrypt(
-            ctx->bytecode + offset + rvm::crypto::kProtectedPrefixBytes,
-            rvm::crypto::kPagedRecordPlainBytes, key,
-            ctx->bytecode + offset, rvm::crypto::kProtectedPrefixBytes,
-            ctx->bytecode + offset + rvm::crypto::kProtectedPrefixBytes +
-                rvm::crypto::kPagedRecordPlainBytes,
-            rvm::crypto::kProtectedSuffixBytes,
-            aad.data(), aad.size(), plaintext);
+        ok = rvm::crypto::aes_gcm_decrypt(ctx->bytecode + offset + rvm::crypto::kProtectedPrefixBytes, rvm::crypto::kPagedRecordPlainBytes, key, ctx->bytecode + offset, rvm::crypto::kProtectedPrefixBytes, ctx->bytecode + offset + rvm::crypto::kProtectedPrefixBytes + rvm::crypto::kPagedRecordPlainBytes, rvm::crypto::kProtectedSuffixBytes, aad.data(), aad.size(), plaintext);
     } catch (...) {
         ok = false;
     }
-    if (ok && plaintext.size() == sizeof(RvmInstruction))
-        std::memcpy(output, plaintext.data(), sizeof(RvmInstruction));
-    if (!plaintext.empty())
-        rvm::crypto::secure_wipe(plaintext.data(), plaintext.size());
+    if (ok && plaintext.size() == sizeof(RvmInstruction)) std::memcpy(output, plaintext.data(), sizeof(RvmInstruction));
+    if (!plaintext.empty()) rvm::crypto::secure_wipe(plaintext.data(), plaintext.size());
     rvm::crypto::secure_wipe(key);
     rvm::crypto::secure_wipe(native_digest);
     rvm::crypto::secure_wipe(allowlist_digest);
     return ok;
 }
 
-} 
+}  // namespace
 
-bool rvm_paged_read_header(RvmContext* ctx,
-                           RvmBytecodeHeader& header) noexcept {
-    if (!ctx || !ctx->paged_bytecode || !decrypt_paged_record(
-            ctx, 0, reinterpret_cast<std::uint8_t*>(&header)))
-        return false;
+bool rvm_paged_read_header(RvmContext* ctx, RvmBytecodeHeader& header) noexcept {
+    if (!ctx || !ctx->paged_bytecode || !decrypt_paged_record(ctx, 0, reinterpret_cast<std::uint8_t*>(&header))) return false;
     ctx->paged_header_cache = header;
     return true;
 }
 
-bool rvm_paged_read_instruction(RvmContext* ctx,
-                                std::size_t instruction_index,
-                                RvmInstruction& instruction) noexcept {
-    if (!ctx || ctx->paged_record_count < 2 ||
-        instruction_index >= ctx->paged_record_count - 1 ||
-        !decrypt_paged_record(ctx, instruction_index + 1,
-                              reinterpret_cast<std::uint8_t*>(&instruction)))
-        return false;
+bool rvm_paged_read_instruction(RvmContext* ctx, std::size_t instruction_index, RvmInstruction& instruction) noexcept {
+    if (!ctx || ctx->paged_record_count < 2 || instruction_index >= ctx->paged_record_count - 1 || !decrypt_paged_record(ctx, instruction_index + 1, reinterpret_cast<std::uint8_t*>(&instruction))) return false;
     ctx->paged_instruction_cache = instruction;
     return true;
 }
@@ -405,27 +327,23 @@ RvmContext* rvm_context_alloc() noexcept {
 
 void rvm_context_free(RvmContext* ctx) noexcept {
     if (!ctx) return;
-    if (protect_private(ctx, sizeof(*ctx), PAGE_READWRITE, true))
-        secure_wipe(ctx, sizeof(*ctx));
+    if (protect_private(ctx, sizeof(*ctx), PAGE_READWRITE, true)) secure_wipe(ctx, sizeof(*ctx));
     VirtualFree(ctx, 0, MEM_RELEASE);
 }
 
 bool rvm_context_protect(RvmContext* ctx, bool writable) noexcept {
     if (!ctx) return false;
-    return protect_private(ctx, sizeof(*ctx),
-                           writable ? PAGE_READWRITE : PAGE_READONLY, false);
+    return protect_private(ctx, sizeof(*ctx), writable ? PAGE_READWRITE : PAGE_READONLY, false);
 }
 
 uint64_t rvm_execute_protected(RvmContext* ctx, bool hardened) {
-    if (!ctx)
-        return rvm_validation_fail(nullptr, RvmFaultCode::InvalidContext);
+    if (!ctx) return rvm_validation_fail(nullptr, RvmFaultCode::InvalidContext);
 
     ctx->fault_code = RvmFaultCode::None;
     ctx->memory_fault = false;
-    if (!ctx->bytecode || ctx->bc_size == 0)
-        return rvm_validation_fail(ctx, RvmFaultCode::InvalidContext);
-    
-  // testing api
+    if (!ctx->bytecode || ctx->bc_size == 0) return rvm_validation_fail(ctx, RvmFaultCode::InvalidContext);
+
+    // testing api
     if (AegisVM::is_untrusted_environment()) {
         ctx->fault_code = RvmFaultCode::EnvironmentDenied;
         ctx->result = RVM_ENVIRONMENT_DENIED_RESULT;
@@ -438,16 +356,11 @@ uint64_t rvm_execute_protected(RvmContext* ctx, bool hardened) {
     const uint64_t checksum = ctx->bytecode_checksum;
 
 #ifdef RVM_PHASE4_TEST_HOOK
-    if (g_phase4_throw_mode == 1)
-        throw std::runtime_error("Phase 4 C++ exception after protected setup");
+    if (g_phase4_throw_mode == 1) throw std::runtime_error("Phase 4 C++ exception after protected setup");
 #endif
 
     PrivateBytecode private_code;
-    if (!private_code.acquire(encrypted, encrypted_size, key, checksum,
-                              ctx->native_coverage,
-                              ctx->native_coverage_size,
-                              ctx->native_call_allowlist,
-                              ctx->native_call_allowlist_count)) {
+    if (!private_code.acquire(encrypted, encrypted_size, key, checksum, ctx->native_coverage, ctx->native_coverage_size, ctx->native_call_allowlist, ctx->native_call_allowlist_count)) {
         ctx->fault_code = RvmFaultCode::Lifecycle;
         ctx->result = RVM_LIFECYCLE_FAILURE_RESULT;
         return ctx->result;
@@ -455,18 +368,14 @@ uint64_t rvm_execute_protected(RvmContext* ctx, bool hardened) {
 
 #ifdef RVM_PHASE4_TEST_HOOK
     ActiveExecution active_execution;
-    if (g_phase4_throw_mode == 2)
-        RaiseException(0xE0000401u, 0, 0, nullptr);
-    if (g_phase4_throw_mode == 4)
-        throw std::runtime_error("Phase 4 C++ exception during private execution");
-    if (g_phase4_probe_callback)
-        g_phase4_probe_callback();
+    if (g_phase4_throw_mode == 2) RaiseException(0xE0000401u, 0, 0, nullptr);
+    if (g_phase4_throw_mode == 4) throw std::runtime_error("Phase 4 C++ exception during private execution");
+    if (g_phase4_probe_callback) g_phase4_probe_callback();
     if (g_phase4_nested_callback && g_phase4_nested_remaining != 0) {
         --g_phase4_nested_remaining;
         (void)g_phase4_nested_callback();
     }
-    if (g_phase4_throw_mode == 3)
-        *static_cast<volatile int*>(nullptr) = 0x4;
+    if (g_phase4_throw_mode == 3) *static_cast<volatile int*>(nullptr) = 0x4;
 #endif
 
     // only context that receives the  decrypted bytecode pointer
@@ -501,9 +410,7 @@ uint64_t rvm_execute_protected(RvmContext* ctx, bool hardened) {
 
     uint64_t result = RVM_LIFECYCLE_FAILURE_RESULT;
     try {
-        result = hardened
-            ? rvm::rvm_harden_execute(execution)
-            : rvm::rvm_execute(execution);
+        result = hardened ? rvm::rvm_harden_execute(execution) : rvm::rvm_execute(execution);
     } catch (...) {
         rvm_context_free(execution);
         throw;
@@ -523,8 +430,7 @@ uint64_t rvm_execute_protected(RvmContext* ctx, bool hardened) {
     ctx->paged_instruction_reader = nullptr;
     rvm::crypto::secure_wipe(ctx->paged_key, sizeof(ctx->paged_key));
     rvm::crypto::secure_wipe(ctx->paged_native_digest, sizeof(ctx->paged_native_digest));
-    rvm::crypto::secure_wipe(ctx->paged_allowlist_digest,
-                             sizeof(ctx->paged_allowlist_digest));
+    rvm::crypto::secure_wipe(ctx->paged_allowlist_digest, sizeof(ctx->paged_allowlist_digest));
     rvm_context_free(execution);
 
     // The context has been restored to the immutable source before cleanup,
@@ -537,7 +443,11 @@ uint64_t rvm_execute_protected(RvmContext* ctx, bool hardened) {
     return result;
 }
 
-} 
+uint64_t rvm_execute_protected(RvmContext* ctx, bool hardened) {
+    return rvm_execute_protected(ctx, AegisVM::EnvironmentProfile::Refuse, hardened);
+}
+
+}  // namespace rvm
 
 extern "C" {
 
@@ -559,9 +469,7 @@ void RvmSetPhase3ProbeCallback(void (*callback)()) { g_phase3_probe_callback = c
 #endif
 
 #ifdef RVM_PHASE4_TEST_HOOK
-unsigned long long RvmGetPhase4Active() {
-    return g_phase4_active.load(std::memory_order_relaxed);
-}
+unsigned long long RvmGetPhase4Active() { return g_phase4_active.load(std::memory_order_relaxed); }
 void RvmSetPhase4NestedCallback(RvmCallback callback, unsigned remaining) {
     g_phase4_nested_callback = callback;
     g_phase4_nested_remaining = remaining;
@@ -596,12 +504,9 @@ uint64_t RvmExecutePtr(rvm::RvmContext* ctx) {
         (void)g_phase3_nested_callback();
     }
     if (g_phase3_probe_callback) g_phase3_probe_callback();
-    if (g_phase3_throw_mode == 1)
-        throw std::runtime_error("Phase 3 C++ exception through VM-enter stub");
-    if (g_phase3_throw_mode == 2)
-        RaiseException(0xE0000301u, EXCEPTION_NONCONTINUABLE, 0, nullptr);
-    if (g_phase3_throw_mode == 3)
-        *static_cast<volatile int*>(nullptr) = 0x3;
+    if (g_phase3_throw_mode == 1) throw std::runtime_error("Phase 3 C++ exception through VM-enter stub");
+    if (g_phase3_throw_mode == 2) RaiseException(0xE0000301u, EXCEPTION_NONCONTINUABLE, 0, nullptr);
+    if (g_phase3_throw_mode == 3) *static_cast<volatile int*>(nullptr) = 0x3;
 #endif
     return rvm::rvm_execute_protected(ctx, false);
 }
@@ -619,10 +524,8 @@ unsigned long long debug_signal_tsc() noexcept {
 }
 
 bool debug_signal_peb() noexcept {
-#if (defined(_MSC_VER) || defined(__clang__)) && \
-    (defined(_M_X64) || defined(__x86_64__))
-    const auto* peb = reinterpret_cast<const std::uint8_t*>(
-        static_cast<std::uintptr_t>(__readgsqword(0x60)));
+#if (defined(_MSC_VER) || defined(__clang__)) && (defined(_M_X64) || defined(__x86_64__))
+    const auto* peb = reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(__readgsqword(0x60)));
     if (peb == nullptr) return false;
     return *reinterpret_cast<volatile const std::uint8_t*>(peb + 2) != 0;
 #else
@@ -639,14 +542,13 @@ bool debug_signal_rdtsc() noexcept {
         for (unsigned i = 0; i < 64; ++i)
             work = work * 3u + 7u;
         const unsigned long long now = debug_signal_tsc();
-        if (now >= previous && now - previous > kDebugSignalCycleBar)
-            ++hits;
+        if (now >= previous && now - previous > kDebugSignalCycleBar) ++hits;
         previous = now;
     }
     return hits >= 2;
 }
 
-} // namespace
+}  // namespace
 
 bool rvm_debug_signal_present() noexcept {
     if (debug_signal_peb()) return true;
@@ -661,9 +563,14 @@ uint64_t RvmExecutePtrHardened(rvm::RvmContext* ctx) {
 }
 
 RVM_NOINLINE
-uint64_t RvmRun(const uint8_t* bytecode, size_t bc_size,
-                const uint64_t* args, size_t nargs) {
-    return rvm::rvm_run(bytecode, bc_size, args, nargs);
+// c entry point, the profile number arrives as a mystery and leaves as a verdict
+uint64_t RvmExecuteProfilePtr(rvm::RvmContext* ctx, std::uint32_t profile, bool hardened) {
+    const auto selected = profile <= static_cast<std::uint32_t>(AegisVM::EnvironmentProfile::Refuse) ? static_cast<AegisVM::EnvironmentProfile>(profile) : AegisVM::EnvironmentProfile::Refuse;
+    return rvm::rvm_execute_protected(ctx, selected, hardened);
 }
 
-} 
+RVM_NOINLINE
+uint64_t RvmRun(const uint8_t* bytecode, size_t bc_size, const uint64_t* args, size_t nargs) {
+    return rvm::rvm_run(bytecode, bc_size, args, nargs);
+}
+}

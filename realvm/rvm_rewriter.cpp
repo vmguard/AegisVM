@@ -83,8 +83,7 @@ struct PeOptionalHeader64 {
     std::uint32_t NumberOfRvaAndSizes;
     PeDataDirectory DataDirectory[16];
 };
-static_assert(sizeof(PeOptionalHeader64) == 240,
-              "pe32+ optional header must be 240 bytes");
+static_assert(sizeof(PeOptionalHeader64) == 240, "pe32+ optional header must be 240 bytes");
 
 struct PeNtHeaders64 {
     std::uint32_t Signature;
@@ -119,8 +118,8 @@ struct RvmMarker {
 };
 
 struct RvmRegion {
-    std::size_t begin = 0; // file offset of RvmBegin
-    std::size_t end = 0; // file offset of RvmEnd
+    std::size_t begin = 0;  // file offset of RvmBegin
+    std::size_t end = 0;  // file offset of RvmEnd
 };
 
 static constexpr char kMarkerBegin[] = "RvmBegin";
@@ -190,8 +189,7 @@ static std::uint32_t fnv1a_32(const std::uint8_t* data, std::size_t size) {
     return hash;
 }
 
-static std::uint32_t derive_region_key(std::uint32_t base_hash,
-                                       std::uint32_t region_index) {
+static std::uint32_t derive_region_key(std::uint32_t base_hash, std::uint32_t region_index) {
     std::uint32_t key = base_hash ^ (0x9E3779B9u * region_index) ^ 0xABCD1234u;
     if (key == 0) key = 0xDEADBEEFu;
     return key;
@@ -207,34 +205,28 @@ static void rvm_xor_crypt(std::uint8_t* data, std::size_t size, std::uint32_t ke
 }
 
 struct StubReferenceLayout {
-    std::uint32_t magic;             // kStubReferenceMagic
-    std::uint32_t execute_lea_off;   // 4C 8D 1D, lea r11 = runtime entry
+    std::uint32_t magic;  // kStubReferenceMagic
+    std::uint32_t execute_lea_off;  // 4C 8D 1D, lea r11 = runtime entry
     std::uint32_t bytecode_lea_off;  // 48 8D 05, lea rax = bytecode
     std::uint32_t coverage_lea_off;  // 48 8D 05, 0 when the body is not covered
-    std::uint32_t allowlist_lea_off; // 48 8D 05, 0 when there are no descriptors
-    std::uint32_t shadow_lea_off;    // 48 8D 05, 0 when no shadow table is published
-    std::uint32_t resume_lea_off;    // 48 8D 05, 0 when no resume map is published
-    std::uint32_t escape_lea_off;    // 48 8D 05, 0 when no escape table is published
-    std::uint32_t handler_lea_off;   // 48 8D 05, per-region handler descriptor table
+    std::uint32_t allowlist_lea_off;  // 48 8D 05, 0 when there are no descriptors
+    std::uint32_t shadow_lea_off;  // 48 8D 05, 0 when no shadow table is published
+    std::uint32_t resume_lea_off;  // 48 8D 05, 0 when no resume map is published
+    std::uint32_t escape_lea_off;  // 48 8D 05, 0 when no escape table is published
+    std::uint32_t handler_lea_off;  // 48 8D 05, per-region handler descriptor table
 };
-static_assert(sizeof(StubReferenceLayout) == 36,
-              "the stub reference record is a fixed-size plaintext blob");
+static_assert(sizeof(StubReferenceLayout) == 36, "the stub reference record is a fixed-size plaintext blob");
 static constexpr std::uint32_t kStubReferenceMagic = 0x354C5253u;  // SRL5
 static constexpr std::size_t kStubReferenceRecordOffset = 9;
-static constexpr std::uint8_t kStubReferenceSkipBytes =
-    static_cast<std::uint8_t>(sizeof(StubReferenceLayout));
+static constexpr std::uint8_t kStubReferenceSkipBytes = static_cast<std::uint8_t>(sizeof(StubReferenceLayout));
 
-enum class RuntimeMode {
-    Standard,
-    Hardened
-};
+enum class RuntimeMode { Standard, Hardened };
 
 static constexpr std::uint32_t kRuntimeModeMarkerStandard = 0x524D5354u;  // RMST
 static constexpr std::uint32_t kRuntimeModeMarkerHardened = 0x524D4844u;  // RMHD
 
 static std::uint32_t runtime_mode_marker(RuntimeMode mode) noexcept {
-    return mode == RuntimeMode::Hardened
-        ? kRuntimeModeMarkerHardened : kRuntimeModeMarkerStandard;
+    return mode == RuntimeMode::Hardened ? kRuntimeModeMarkerHardened : kRuntimeModeMarkerStandard;
 }
 
 static const char* runtime_mode_name(RuntimeMode mode) noexcept {
@@ -255,9 +247,9 @@ static bool parse_runtime_option(const char* arg, RuntimeMode& mode) {
 }
 
 enum class EntryProfile : std::uint32_t {
-    Off = 0,    // skip the probe entirely
-    Report = 1, // run it, never refuse (telemetry only)
-    Refuse = 2, // fail closed on strong VM evidence or an integrity read
+    Off = 0,  // skip the probe entirely
+    Report = 1,  // run it, never refuse
+    Refuse = 2,  // fail closed on strong VM evidence or an integrity read
 };
 
 static bool parse_entry_profile_option(const char* arg, EntryProfile& profile) {
@@ -279,9 +271,9 @@ static bool parse_entry_profile_option(const char* arg, EntryProfile& profile) {
 
 static const char* entry_profile_name(EntryProfile profile) noexcept {
     switch (profile) {
-        case EntryProfile::Off: return "off";
-        case EntryProfile::Report: return "report";
-        case EntryProfile::Refuse: return "refuse";
+    case EntryProfile::Off: return "off";
+    case EntryProfile::Report: return "report";
+    case EntryProfile::Refuse: return "refuse";
     }
     return "refuse";
 }
@@ -289,8 +281,7 @@ static const char* entry_profile_name(EntryProfile profile) noexcept {
 static bool validate_aslr_support(const PeNtHeaders64* nt) {
     constexpr std::uint16_t kDynamicBase = 0x0040;
     const auto& reloc = nt->OptionalHeader.DataDirectory[5];
-    if ((nt->OptionalHeader.DllCharacteristics & kDynamicBase) != 0 &&
-        (reloc.VirtualAddress == 0 || reloc.Size == 0)) {
+    if ((nt->OptionalHeader.DllCharacteristics & kDynamicBase) != 0 && (reloc.VirtualAddress == 0 || reloc.Size == 0)) {
         std::fprintf(stderr,
                      "FATAL: input enables ASLR but has no relocation directory; "
                      "rewritten image cannot be validated for rebasing.\n");
@@ -301,9 +292,9 @@ static bool validate_aslr_support(const PeNtHeaders64* nt) {
 
 // NOP fill for a body the rewriter takes over, patterned so a second run can spot it
 static constexpr std::uint8_t kVirtualizedNoopPattern[] = {
-    0x90, // nop
-    0x66, 0x90, // xchg ax, ax
-    0x0F, 0x1F, 0x00 // nop dword ptr [rax]
+    0x90,  // nop
+    0x66, 0x90,  // xchg ax, ax
+    0x0F, 0x1F, 0x00  // nop dword ptr [rax]
 };
 
 static void fill_virtualized_body(std::uint8_t* dst, std::size_t size) {
@@ -311,15 +302,15 @@ static void fill_virtualized_body(std::uint8_t* dst, std::size_t size) {
     std::size_t offset = 0;
     for (; offset + pattern_size <= size; offset += pattern_size)
         std::memcpy(dst + offset, kVirtualizedNoopPattern, pattern_size);
-    for (; offset < size; ++offset) dst[offset] = 0x90;
+    for (; offset < size; ++offset)
+        dst[offset] = 0x90;
 }
 
 static bool is_virtualized_body(const std::uint8_t* src, std::size_t size) {
     constexpr std::size_t pattern_size = sizeof(kVirtualizedNoopPattern);
     std::size_t offset = 0;
     for (; offset + pattern_size <= size; offset += pattern_size) {
-        if (std::memcmp(src + offset, kVirtualizedNoopPattern, pattern_size) != 0)
-            return false;
+        if (std::memcmp(src + offset, kVirtualizedNoopPattern, pattern_size) != 0) return false;
     }
     for (; offset < size; ++offset)
         if (src[offset] != 0x90) return false;
@@ -336,20 +327,15 @@ struct RewriteSeedStream {
     std::size_t block_offset = sizeof(block);
 };
 RewriteSeedStream g_rewrite_seed;
-constexpr std::uint8_t kRewriteSeedDomain[16] = {
-    'A','e','g','i','s','V','M','.','3','2','.','1','1','D','R','B'
-};
+constexpr std::uint8_t kRewriteSeedDomain[16] = {'A', 'e', 'g', 'i', 's', 'V', 'M', '.', '3', '2', '.', '1', '1', 'D', 'R', 'B'};
 
 bool refill_rewrite_seed_block() {
     std::array<std::uint8_t, 16 + sizeof(kRewriteSeedDomain) + 8> material{};
     std::memcpy(material.data(), g_rewrite_seed.master.data(), 16);
-    std::memcpy(material.data() + 16, kRewriteSeedDomain,
-                sizeof(kRewriteSeedDomain));
+    std::memcpy(material.data() + 16, kRewriteSeedDomain, sizeof(kRewriteSeedDomain));
     const std::uint64_t index = g_rewrite_seed.block_index++;
-    std::memcpy(material.data() + 16 + sizeof(kRewriteSeedDomain), &index,
-                sizeof(index));
-    const bool ok = rvm::crypto::sha256(material.data(), material.size(),
-                                        g_rewrite_seed.block);
+    std::memcpy(material.data() + 16 + sizeof(kRewriteSeedDomain), &index, sizeof(index));
+    const bool ok = rvm::crypto::sha256(material.data(), material.size(), g_rewrite_seed.block);
     rvm::crypto::secure_wipe(material);
     g_rewrite_seed.block_offset = ok ? 0 : g_rewrite_seed.block.size();
     return ok;
@@ -358,14 +344,11 @@ bool refill_rewrite_seed_block() {
 bool rewrite_random(std::uint8_t* output, std::size_t size) {
     if (!g_rewrite_seed.active) return rvm::crypto::random_bytes(output, size);
     while (size != 0) {
-        const std::size_t room =
-            g_rewrite_seed.block.size() - g_rewrite_seed.block_offset;
+        const std::size_t room = g_rewrite_seed.block.size() - g_rewrite_seed.block_offset;
         if (room == 0 && !refill_rewrite_seed_block()) return false;
-        const std::size_t avail =
-            g_rewrite_seed.block.size() - g_rewrite_seed.block_offset;
+        const std::size_t avail = g_rewrite_seed.block.size() - g_rewrite_seed.block_offset;
         const std::size_t take = size < avail ? size : avail;
-        std::memcpy(output, g_rewrite_seed.block.data() +
-                               g_rewrite_seed.block_offset, take);
+        std::memcpy(output, g_rewrite_seed.block.data() + g_rewrite_seed.block_offset, take);
         g_rewrite_seed.block_offset += take;
         output += take;
         size -= take;
@@ -380,9 +363,7 @@ bool rewrite_random(std::array<std::uint8_t, N>& output) {
 }  // namespace
 
 static double percent_of(std::size_t part, std::size_t whole) {
-    return whole == 0 ? 0.0
-                      : 100.0 * static_cast<double>(part) /
-                            static_cast<double>(whole);
+    return whole == 0 ? 0.0 : 100.0 * static_cast<double>(part) / static_cast<double>(whole);
 }
 
 static std::string manifest_escape(const char* text) {
@@ -427,18 +408,15 @@ static bool read_pe_view(const std::vector<std::uint8_t>& img, PeView& view) {
     return true;
 }
 
-static bool read_section(const std::vector<std::uint8_t>& img, const PeView& view,
-                         unsigned index, PeSectionHeader& out) {
+static bool read_section(const std::vector<std::uint8_t>& img, const PeView& view, unsigned index, PeSectionHeader& out) {
     if (index >= view.nt.FileHeader.NumberOfSections) return false;
-    const std::size_t offset = view.nt_offset + sizeof(PeNtHeaders64) +
-        static_cast<std::size_t>(index) * sizeof(PeSectionHeader);
+    const std::size_t offset = view.nt_offset + sizeof(PeNtHeaders64) + static_cast<std::size_t>(index) * sizeof(PeSectionHeader);
     if (offset + sizeof(PeSectionHeader) > img.size()) return false;
     std::memcpy(&out, img.data() + offset, sizeof(out));
     return true;
 }
 
-static bool read_sections(const std::vector<std::uint8_t>& img, const PeView& view,
-                          std::vector<PeSectionHeader>& sections) {
+static bool read_sections(const std::vector<std::uint8_t>& img, const PeView& view, std::vector<PeSectionHeader>& sections) {
     sections.clear();
     for (unsigned i = 0; i < view.nt.FileHeader.NumberOfSections; ++i) {
         PeSectionHeader section{};
@@ -454,13 +432,11 @@ static std::string section_name(const PeSectionHeader& section) {
     return std::string(name);
 }
 
-static bool rva_to_file(const std::vector<std::uint8_t>& img, const PeView& view,
-                        std::uint32_t rva, std::size_t& offset) {
+static bool rva_to_file(const std::vector<std::uint8_t>& img, const PeView& view, std::uint32_t rva, std::size_t& offset) {
     for (unsigned i = 0; i < view.nt.FileHeader.NumberOfSections; ++i) {
         PeSectionHeader section{};
         if (!read_section(img, view, i, section)) return false;
-        const std::uint32_t span = section.VirtualSize != 0
-            ? section.VirtualSize : section.SizeOfRawData;
+        const std::uint32_t span = section.VirtualSize != 0 ? section.VirtualSize : section.SizeOfRawData;
         if (rva < section.VirtualAddress) continue;
         const std::uint32_t delta = rva - section.VirtualAddress;
         if (delta >= span) continue;
@@ -471,8 +447,7 @@ static bool rva_to_file(const std::vector<std::uint8_t>& img, const PeView& view
     return false;
 }
 
-static bool file_to_rva(const std::vector<std::uint8_t>& img, const PeView& view,
-                        std::size_t offset, std::uint32_t& rva) {
+static bool file_to_rva(const std::vector<std::uint8_t>& img, const PeView& view, std::size_t offset, std::uint32_t& rva) {
     for (unsigned i = 0; i < view.nt.FileHeader.NumberOfSections; ++i) {
         PeSectionHeader section{};
         if (!read_section(img, view, i, section)) return false;
@@ -485,25 +460,19 @@ static bool file_to_rva(const std::vector<std::uint8_t>& img, const PeView& view
     return false;
 }
 
-static std::uint32_t next_section_rva(const PeNtHeaders64& nt,
-                                      const std::vector<PeSectionHeader>& sections) {
-    const std::uint32_t alignment = nt.OptionalHeader.SectionAlignment != 0
-        ? nt.OptionalHeader.SectionAlignment : 0x1000;
+static std::uint32_t next_section_rva(const PeNtHeaders64& nt, const std::vector<PeSectionHeader>& sections) {
+    const std::uint32_t alignment = nt.OptionalHeader.SectionAlignment != 0 ? nt.OptionalHeader.SectionAlignment : 0x1000;
     std::uint32_t end = align_u32(nt.OptionalHeader.SizeOfHeaders, alignment);
     for (const PeSectionHeader& section : sections) {
-        const std::uint32_t size = section.VirtualSize > section.SizeOfRawData
-            ? section.VirtualSize : section.SizeOfRawData;
-        const std::uint32_t section_end =
-            align_u32(section.VirtualAddress + size, alignment);
+        const std::uint32_t size = section.VirtualSize > section.SizeOfRawData ? section.VirtualSize : section.SizeOfRawData;
+        const std::uint32_t section_end = align_u32(section.VirtualAddress + size, alignment);
         if (section_end > end) end = section_end;
     }
     return end;
 }
 
 // TODO: extend the section table, align the payload, patch SizeOfImage and Checksum
-static bool append_pe_section(std::vector<std::uint8_t>& img, const std::string& name,
-                              const std::vector<std::uint8_t>& payload,
-                              std::uint32_t characteristics) {
+static bool append_pe_section(std::vector<std::uint8_t>& img, const std::string& name, const std::vector<std::uint8_t>& payload, std::uint32_t characteristics) {
     (void)img;
     (void)name;
     (void)payload;
@@ -513,14 +482,11 @@ static bool append_pe_section(std::vector<std::uint8_t>& img, const std::string&
 
 static bool validate_layout(const std::vector<std::uint8_t>& img, const PeView& view) {
     const PeNtHeaders64& nt = view.nt;
-    if (nt.OptionalHeader.SectionAlignment == 0 ||
-        nt.OptionalHeader.FileAlignment == 0) {
+    if (nt.OptionalHeader.SectionAlignment == 0 || nt.OptionalHeader.FileAlignment == 0) {
         std::fprintf(stderr, "validate: zero section or file alignment\n");
         return false;
     }
-    const std::size_t table_end = view.nt_offset + sizeof(PeNtHeaders64) +
-        static_cast<std::size_t>(nt.FileHeader.NumberOfSections) *
-            sizeof(PeSectionHeader);
+    const std::size_t table_end = view.nt_offset + sizeof(PeNtHeaders64) + static_cast<std::size_t>(nt.FileHeader.NumberOfSections) * sizeof(PeSectionHeader);
     if (table_end > img.size()) {
         std::fprintf(stderr, "validate: section table runs past the file\n");
         return false;
@@ -536,8 +502,7 @@ static bool validate_layout(const std::vector<std::uint8_t>& img, const PeView& 
             return false;
         }
         if (section.SizeOfRawData == 0) continue;
-        const std::uint64_t end = static_cast<std::uint64_t>(section.PointerToRawData) +
-            section.SizeOfRawData;
+        const std::uint64_t end = static_cast<std::uint64_t>(section.PointerToRawData) + section.SizeOfRawData;
         if (end > img.size()) {
             std::fprintf(stderr, "validate: section %u data runs past the file\n", i);
             return false;
@@ -552,10 +517,7 @@ struct RegionShadowTable {
     std::uint32_t handler_frames = 0;
 };
 
-
-static bool build_region_shadow_table(const std::vector<std::uint8_t>& img,
-                                      const PeView& view, const RvmRegion& region,
-                                      RegionShadowTable& table, const char** why) {
+static bool build_region_shadow_table(const std::vector<std::uint8_t>& img, const PeView& view, const RvmRegion& region, RegionShadowTable& table, const char** why) {
     (void)img;
     (void)view;
     (void)region;
@@ -587,22 +549,15 @@ static void put_u32_le(std::vector<std::uint8_t>& out, std::uint32_t value) {
 }
 
 static std::uint32_t get_u32_le(const std::uint8_t* p) {
-    return static_cast<std::uint32_t>(p[0]) |
-           (static_cast<std::uint32_t>(p[1]) << 8) |
-           (static_cast<std::uint32_t>(p[2]) << 16) |
-           (static_cast<std::uint32_t>(p[3]) << 24);
+    return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) | (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
 }
 
 static std::size_t resume_map_bytes(std::uint32_t entries) {
     return kResumeMapHeader + static_cast<std::size_t>(entries) * kResumeMapEntry;
 }
 
-// TODO: record the guest rva of every emitted record in the translator, then fill this map
-// from that list; today the translator keeps no per-record rva
-static bool build_region_resume_map(const std::vector<std::uint8_t>& img,
-                                    const RvmRegion& region,
-                                    const std::vector<std::uint8_t>& bytecode,
-                                    RegionResumeMap& map, const char** why) {
+// TODO: record the guest rva of every emitted record in the translator, then fill this map from that list
+static bool build_region_resume_map(const std::vector<std::uint8_t>& img, const RvmRegion& region, const std::vector<std::uint8_t>& bytecode, RegionResumeMap& map, const char** why) {
     (void)img;
     (void)region;
     (void)bytecode;
@@ -612,9 +567,7 @@ static bool build_region_resume_map(const std::vector<std::uint8_t>& img,
 }
 
 // the blob the runtime reads: header, then ascending guest rva and record pairs
-static bool serialize_region_resume_map(const RegionResumeMap& map,
-                                        std::vector<std::uint8_t>& out,
-                                        const char** why) {
+static bool serialize_region_resume_map(const RegionResumeMap& map, std::vector<std::uint8_t>& out, const char** why) {
     out.clear();
     if (map.entries.empty()) {
         if (why) *why = "the resume map holds no entry";
@@ -656,8 +609,7 @@ static bool serialize_region_resume_map(const RegionResumeMap& map,
 
 // --validate check: an entry outside the stream or out of order would make the exact
 // lookup answer for an address the rewriter never emitted
-static bool validate_region_resume_map(const std::uint8_t* map, std::size_t size,
-                                       std::uint32_t image_size, const char** why) {
+static bool validate_region_resume_map(const std::uint8_t* map, std::size_t size, std::uint32_t image_size, const char** why) {
     if (map == nullptr || size < kResumeMapHeader) {
         if (why) *why = "resume map header is missing";
         return false;
@@ -703,6 +655,61 @@ static bool validate_region_resume_map(const std::uint8_t* map, std::size_t size
     return true;
 }
 
+// --seed: material for the seeded rewrite stream
+static bool seed_rewrite_stream(const std::array<std::uint8_t, 16>& master) {
+    g_rewrite_seed = RewriteSeedStream{};
+    g_rewrite_seed.master = master;
+    g_rewrite_seed.active = true;
+    return refill_rewrite_seed_block();
+}
+
+// the two halves of the key, they never meet in public
+struct RegionCrypto {
+    // plaintext fragments kept only during rewriting and validation
+    std::uint64_t key_part = 0;
+    std::uint64_t checksum_part = 0;
+    std::uint64_t stored_key_part = 0;
+    std::uint64_t stored_checksum_part = 0;
+    std::uint64_t key_mask = 0;
+    std::uint64_t checksum_mask = 0;
+};
+
+// drakes latest album on the bytecode
+static bool apply_random_bytecode_obfuscation(std::vector<std::uint8_t>& bytecode, bool checks_declared, bool coverage_declared, unsigned clone_count, std::uint32_t base_seed, std::uint32_t* out_seed = nullptr) {
+    if (bytecode.size() < sizeof(rvm::RvmBytecodeHeader)) return false;
+    auto* header = reinterpret_cast<rvm::RvmBytecodeHeader*>(bytecode.data());
+    if (header->magic != rvm::RVM_BC_MAGIC || header->version != rvm::RVM_BC_VERSION || header->num_insns == 0 || bytecode.size() != sizeof(rvm::RvmBytecodeHeader) + static_cast<std::size_t>(header->num_insns) * sizeof(rvm::RvmInstruction)) return false;
+
+    std::uint32_t seed = base_seed;
+    if (seed == 0) {
+        std::array<std::uint8_t, sizeof(std::uint32_t)> random_seed{};
+        if (!rewrite_random(random_seed)) return false;
+        std::memcpy(&seed, random_seed.data(), sizeof(seed));
+    }
+    seed &= rvm::RVM_BC_OPCODE_SEED_MASK;
+    if (seed == 0) seed = 0x13579BDFu;
+    seed = rvm::rvm_region_clone_seed(seed, clone_count);
+    seed = coverage_declared ? (seed | rvm::RVM_BC_IN_STREAM_COVERAGE) : (seed & ~rvm::RVM_BC_IN_STREAM_COVERAGE);
+    if (out_seed) *out_seed = seed;
+    for (std::uint32_t i = 0; i < header->num_insns; ++i) {
+        auto* insn = reinterpret_cast<rvm::RvmInstruction*>(bytecode.data() + sizeof(rvm::RvmBytecodeHeader) + static_cast<std::size_t>(i) * sizeof(rvm::RvmInstruction));
+        const std::uint8_t logical = rvm::rvm_decode_opcode(insn->opcode);
+        if (logical >= rvm::RVM_MAX) return false;
+        if (rvm::superop::is_fused_kind(rvm::superop::kind_from_opcode(logical))) {
+            const rvm::superop::Kind kind = rvm::superop::kind_from_opcode(logical);
+            unsigned ordinal = 0;
+            if (logical == rvm::RVM_SUPER_MOV_RI_ALU && (static_cast<std::uint32_t>(insn->_pad) & (1u << 21)) != 0) ordinal = 1;
+            const std::uint8_t id = rvm::superop::encode_id(seed, kind, ordinal);
+            if (id == 0xFF) return false;
+            insn->_pad = static_cast<std::int32_t>((static_cast<std::uint32_t>(insn->_pad) & ~0xFFu) | id);
+        }
+        insn->opcode = rvm::rvm_encode_opcode_seed(logical, seed, static_cast<std::size_t>(i));
+        rvm::rvm_encode_instruction_storage(*insn, seed, static_cast<std::size_t>(i));
+    }
+    header->data_size = rvm::RVM_BC_OPCODE_SEED_FLAG | seed | (checks_declared ? rvm::RVM_BC_IN_STREAM_CHECKS : 0u);
+    return true;
+}
+
 struct RegionPlan {
     std::uint32_t seed = 0;
     std::size_t native_bytes = 0;
@@ -710,39 +717,32 @@ struct RegionPlan {
     std::vector<std::string> escapes;  // instructions that cannot be translated yet, but maybe soon
 };
 
-static RegionPlan plan_region(const std::vector<std::uint8_t>& img, const RvmRegion& region,
-                              unsigned index) {
+static RegionPlan plan_region(const std::vector<std::uint8_t>& img, const RvmRegion& region, unsigned index) {
     RegionPlan plan;
     plan.native_bytes = region.end - region.begin;
-    plan.seed = derive_region_key(
-        fnv1a_32(img.data() + region.begin, plan.native_bytes),
-        static_cast<std::uint32_t>(index + 1));
+    plan.seed = derive_region_key(fnv1a_32(img.data() + region.begin, plan.native_bytes), static_cast<std::uint32_t>(index + 1));
     // 16 byte records with room to grow past the native length
     plan.record_budget = plan.native_bytes / 16 * 3 + 256;
     return plan;
 }
 
 // marker scan
-static void find_markers(const std::vector<std::uint8_t>& img,
-                         std::vector<RvmMarker>& markers) {
+static void find_markers(const std::vector<std::uint8_t>& img, std::vector<RvmMarker>& markers) {
     const auto scan = [&img, &markers](const char* needle, bool begin) {
         const std::size_t length = std::strlen(needle);
         if (length > img.size()) return;
         for (std::size_t i = 0; i + length <= img.size(); ++i) {
-            if (std::memcmp(img.data() + i, needle, length) == 0)
-                markers.push_back(RvmMarker{ i, begin });
+            if (std::memcmp(img.data() + i, needle, length) == 0) markers.push_back(RvmMarker{i, begin});
         }
     };
     scan(kMarkerBegin, true);
     scan(kMarkerEnd, false);
-    std::stable_sort(markers.begin(), markers.end(),
-                     [](const RvmMarker& a, const RvmMarker& b) {
-                         return a.offset < b.offset;
-                     });
+    std::stable_sort(markers.begin(), markers.end(), [](const RvmMarker& a, const RvmMarker& b) {
+        return a.offset < b.offset;
+    });
 }
 
-static std::vector<RvmRegion> pair_regions(const std::vector<RvmMarker>& markers,
-                                           unsigned& unpaired) {
+static std::vector<RvmRegion> pair_regions(const std::vector<RvmMarker>& markers, unsigned& unpaired) {
     std::vector<RvmRegion> regions;
     std::vector<std::size_t> open;
     unpaired = 0;
@@ -761,7 +761,7 @@ static std::vector<RvmRegion> pair_regions(const std::vector<RvmMarker>& markers
             ++unpaired;
             continue;
         }
-        regions.push_back(RvmRegion{ begin, marker.offset });
+        regions.push_back(RvmRegion{begin, marker.offset});
     }
     unpaired += static_cast<unsigned>(open.size());
     return regions;
@@ -776,18 +776,14 @@ static void print_usage(const char* program) {
 
 static void print_sections(const std::vector<PeSectionHeader>& sections) {
     for (const PeSectionHeader& section : sections) {
-        std::printf("  %-8s rva=0x%08x vsize=%u raw=0x%08x size=%u flags=0x%08x\n",
-                    section_name(section).c_str(), section.VirtualAddress,
-                    section.VirtualSize, section.PointerToRawData,
-                    section.SizeOfRawData, section.Characteristics);
+        std::printf("  %-8s rva=0x%08x vsize=%u raw=0x%08x size=%u flags=0x%08x\n", section_name(section).c_str(), section.VirtualAddress, section.VirtualSize, section.PointerToRawData, section.SizeOfRawData, section.Characteristics);
     }
 }
 
 static void print_regions(const std::vector<RvmRegion>& regions) {
     for (std::size_t i = 0; i < regions.size(); ++i) {
         const RvmRegion& region = regions[i];
-        std::printf("  region %zu 0x%zx..0x%zx (%zu bytes)\n", i, region.begin,
-                    region.end, region.end - region.begin);
+        std::printf("  region %zu 0x%zx..0x%zx (%zu bytes)\n", i, region.begin, region.end, region.end - region.begin);
     }
 }
 
@@ -840,10 +836,7 @@ int main(int argc, char** argv) {
     }
 
     std::printf("rvm_rewriter: %s\n", input);
-    std::printf("  runtime=%s sections=%u image=%u bytes base=0x%llx\n",
-                runtime_mode_name(runtime), view.nt.FileHeader.NumberOfSections,
-                view.nt.OptionalHeader.SizeOfImage,
-                static_cast<unsigned long long>(view.nt.OptionalHeader.ImageBase));
+    std::printf("  runtime=%s sections=%u image=%u bytes base=0x%llx\n", runtime_mode_name(runtime), view.nt.FileHeader.NumberOfSections, view.nt.OptionalHeader.SizeOfImage, static_cast<unsigned long long>(view.nt.OptionalHeader.ImageBase));
 
     std::vector<PeSectionHeader> sections;
     if (!read_sections(image, view, sections)) {
@@ -856,8 +849,7 @@ int main(int argc, char** argv) {
     find_markers(image, markers);
     unsigned unpaired = 0;
     const std::vector<RvmRegion> regions = pair_regions(markers, unpaired);
-    std::printf("  %zu marker(s), %zu region(s), %u unpaired\n", markers.size(),
-                regions.size(), unpaired);
+    std::printf("  %zu marker(s), %zu region(s), %u unpaired\n", markers.size(), regions.size(), unpaired);
     print_regions(regions);
 
     if (validate_only) {
@@ -868,8 +860,7 @@ int main(int argc, char** argv) {
         }
         for (std::size_t i = 0; i < regions.size(); ++i) {
             // a second rewrite of a taken-over body would read nops as guest bytes
-            if (is_virtualized_body(image.data() + regions[i].begin,
-                                    regions[i].end - regions[i].begin)) {
+            if (is_virtualized_body(image.data() + regions[i].begin, regions[i].end - regions[i].begin)) {
                 std::fprintf(stderr, "validate: region %zu is already virtualized\n", i);
                 return 1;
             }
@@ -888,8 +879,7 @@ int main(int argc, char** argv) {
     }
 
     const std::uint32_t next_rva = next_section_rva(view.nt, sections);
-    std::printf("  next section rva=0x%08x, mode marker=0x%08x\n", next_rva,
-                runtime_mode_marker(runtime));
+    std::printf("  next section rva=0x%08x, mode marker=0x%08x\n", next_rva, runtime_mode_marker(runtime));
 
     for (std::size_t i = 0; i < regions.size(); ++i) {
         const RegionPlan plan = plan_region(image, regions[i], static_cast<unsigned>(i));
@@ -898,11 +888,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "rvm_rewriter: region %zu is not inside a section\n", i);
             return 1;
         }
-        const std::int64_t displacement =
-            static_cast<std::int64_t>(next_rva) - static_cast<std::int64_t>(region_rva);
-        std::printf("  plan %zu rva=0x%08x seed=0x%08x records=%zu rel32=%s\n", i,
-                    region_rva, plan.seed, plan.record_budget,
-                    fits_rel32(displacement) ? "fits" : "needs a stub");
+        const std::int64_t displacement = static_cast<std::int64_t>(next_rva) - static_cast<std::int64_t>(region_rva);
+        std::printf("  plan %zu rva=0x%08x seed=0x%08x records=%zu rel32=%s\n", i, region_rva, plan.seed, plan.record_budget, fits_rel32(displacement) ? "fits" : "needs a stub");
         RegionShadowTable shadow;
         const char* why = nullptr;
         if (!build_region_shadow_table(image, view, regions[i], shadow, &why)) {
@@ -915,21 +902,14 @@ int main(int argc, char** argv) {
         } else if (!serialize_region_resume_map(resume, resume_blob, &why)) {
             std::printf("  plan %zu resume: %s\n", i, why ? why : "refused");
         }
-        if (!resume_blob.empty() &&
-            !validate_region_resume_map(resume_blob.data(), resume_blob.size(),
-                                        static_cast<std::uint32_t>(
-                                            view.nt.OptionalHeader.SizeOfImage),
-                                        &why)) {
-            std::fprintf(stderr, "rvm_rewriter: region %zu resume map is invalid: %s\n", i,
-                         why ? why : "no reason");
+        if (!resume_blob.empty() && !validate_region_resume_map(resume_blob.data(), resume_blob.size(), static_cast<std::uint32_t>(view.nt.OptionalHeader.SizeOfImage), &why)) {
+            std::fprintf(stderr, "rvm_rewriter: region %zu resume map is invalid: %s\n", i, why ? why : "no reason");
             return 1;
         }
     }
 
     // TODO: translate each region, emit .rvm via append_pe_section, fill the native body with kVirtualizedNoopPattern
     // patch the marked call sites and write_file the result
-    std::fprintf(stderr,
-                 "rvm_rewriter: translation is not implemented yet, %s not written\n",
-                 output);
+    std::fprintf(stderr, "rvm_rewriter: translation is not implemented yet, %s not written\n", output);
     return 3;
 }
